@@ -28,7 +28,7 @@ from vllm.v1.kv_cache_layout import (
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.config.cache import SlabSharing
+    from vllm.config.cache import KVSlabEviction, MambaSlabFetch, SlabSharing
     from vllm.v1.attention.backend import MultipleOf
     from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
 
@@ -919,6 +919,10 @@ class KVCacheConfig:
     """Resolved retention policy for local prefix-cache checkpoints."""
     slab_sharing: SlabSharing = "exclusive"
     """Which free blocks of held slabs a new block may come from."""
+    kv_slab_eviction: KVSlabEviction = "slab"
+    """Which free slab with cached blocks a new slab is taken from."""
+    mamba_slab_fetch: MambaSlabFetch = "fresh"
+    """Whether a Mamba state crossing a block boundary takes a new block."""
     kv_cache_layout: str | None = None
     """The KV cache layout resolved by the engine core, adopted by all workers."""
     hash_block_size: int | None = None

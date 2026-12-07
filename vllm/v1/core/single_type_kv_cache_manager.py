@@ -1958,7 +1958,11 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         self.cached_blocks_this_step: set[BlockHashWithGroupId] = set()
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
+        # `CacheConfig.mamba_slab_fetch == "reuse"`, set by the coordinator.
+        self.reuse_state_blocks = False
         if self.prefix_caching:
+            # Prompt length of each request whose blocks were cached once.
+            self._num_prompt_tokens: dict[str, int] = {}
             # Mapping from request ID to the index of the block
             # allocated in the previous step
             self.last_state_block_idx: dict[str, int] = {}
@@ -2248,6 +2252,38 @@ class MambaManager(SingleTypeKVCacheManager):
             default=0,
         )
 
+    def _reusable_state_block(self, request_id: str) -> KVCacheBlock | None:
+        """With `reuse_state_blocks`, the running request's last state block
+        if nothing will keep the state at its block end, so the state after
+        the boundary may overwrite it in place; else None."""
+        if (
+            not self.reuse_state_blocks
+            or not self.prefix_caching
+            or self.num_speculative_blocks
+            or request_id not in self._allocated_block_reqs
+            or request_id in self._partial_hit_reqs
+        ):
+            return None
+        num_prompt_tokens = self._num_prompt_tokens.get(request_id)
+        blocks = self.req_to_blocks.get(request_id)
+        if num_prompt_tokens is None or not blocks:
+            return None
+        idx = len(blocks) - 1
+        block = blocks[idx]
+        # Null, also held by a prefix hit, or cached: its state is kept.
+        if not self.block_pool.is_block_writable(block):
+            return None
+        if idx == self._decode_resume_blocks.get(request_id):
+            return None
+        if (
+            self.keep_decode_resume_state
+            and idx >= num_prompt_tokens // self.block_size
+            and (idx + 1) * self.block_size % self.scheduler_block_size == 0
+        ):
+            # `cache_blocks_on_free` may cache it as the decode resume state.
+            return None
+        return block
+
     def get_num_blocks_to_allocate(
         self,
         request_id: str,
@@ -2308,6 +2344,9 @@ class MambaManager(SingleTypeKVCacheManager):
             if num_table_new_blocks > 0:
                 table_cap = 1 if blocks_allocated else 1 + self.num_speculative_blocks
                 num_table_new_blocks = min(num_table_new_blocks, table_cap)
+                if self._reusable_state_block(request_id) is not None:
+                    # The new state goes in the block of the old one.
+                    num_table_new_blocks -= 1
 
             has_partial_hit = (
                 self._has_partial_local_hit(
@@ -2359,6 +2398,7 @@ class MambaManager(SingleTypeKVCacheManager):
             blocks_allocated = request_id in self._allocated_block_reqs
 
             if num_required_blocks > prev_block_len:
+                reused = self._reusable_state_block(request_id)
                 # Record the last state block
                 if blocks_allocated:
                     # We always save the running state at the last
@@ -2391,6 +2431,15 @@ class MambaManager(SingleTypeKVCacheManager):
                             self._relocate_speculative_block(req_blocks, block_idx)
                         else:
                             break
+                if reused is not None:
+                    # Move the old state's block to the new state's index: the
+                    # worker copies the state onto itself and writes on.
+                    assert req_blocks[prev_block_len - 1] is reused
+                    assert len(req_blocks) == num_required_blocks - 1
+                    req_blocks[prev_block_len - 1] = self._null_block
+                    req_blocks.append(reused)
+                    self._allocated_block_reqs.add(request_id)
+                    return req_blocks[prev_block_len:]
                 num_table_new_blocks = num_required_blocks - len(req_blocks)
             else:
                 num_table_new_blocks = 0
@@ -2560,6 +2609,7 @@ class MambaManager(SingleTypeKVCacheManager):
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         if self.prefix_caching:
             self._allocated_block_reqs.discard(request_id)
+            self._num_prompt_tokens.pop(request_id, None)
             self.last_state_block_idx.pop(request_id, None)
             self._num_retired_blocks.pop(request_id, None)
             self._decode_resume_blocks.pop(request_id, None)
@@ -2618,6 +2668,7 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         num_cached_blocks_after = self.num_cached_block.get(request.request_id, 0)
         if self.prefix_caching:
+            self._num_prompt_tokens[request.request_id] = request.num_prompt_tokens
             partial_hash = self._cache_partial_tail_block(request, num_tokens)
             if partial_hash is not None:
                 self.cached_blocks_this_step.add(partial_hash)

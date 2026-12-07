@@ -177,6 +177,9 @@ MambaDType = Literal["auto", "float32", "float16", "bfloat16"]
 PrefixCachingHashAlgo = Literal["sha256", "sha256_cbor", "xxhash", "xxhash_cbor"]
 KVOffloadingBackend = Literal["native", "lmcache"]
 SlabSharing = Literal["exclusive", "shared", "prefer-exclusive"]
+KVSlabPacking = Literal["auto", "none"]
+KVSlabEviction = Literal["slab", "block"]
+MambaSlabFetch = Literal["fresh", "reuse"]
 
 
 @config
@@ -317,6 +320,28 @@ class CacheConfig:
     held slab, fullest first, then new slabs.
     - "prefer-exclusive": as "exclusive", then other open slabs, fullest first,
     once the request's budget for fresh slabs runs out."""
+    kv_slab_packing: KVSlabPacking = "auto"
+    """How the planner fits the blocks of KV cache groups into a slab:
+    - "auto": a full-attention or sliding-window group with blocks smaller
+    than the slab packs `blocks_per_slab` blocks into it.
+    - "none": every group has one block per slab; such a group's block_size is
+    multiplied by the `blocks_per_slab` "auto" picks, so one block fills the
+    slab. This overrides `block_size` for those groups, and the attention
+    backend must accept the larger block."""
+    kv_slab_eviction: KVSlabEviction = "slab"
+    """Which free slab with cached blocks a new slab is taken from:
+    - "slab": the one released longest ago (least recently freed slab).
+    - "block": the one whose blocks were cached or hit by a prefix hit
+    longest ago. Slabs without cached blocks, unpinned slabs and
+    deprioritized Mamba states keep their "slab" order."""
+    mamba_slab_fetch: MambaSlabFetch = "fresh"
+    """What a running request's prefix-caching Mamba group does when its
+    state crosses a Mamba block boundary:
+    - "fresh": take a new block for the new state and free the old one after
+    the step, or keep it cached if prefix caching retains it.
+    - "reuse": keep writing the new state in the old block when prefix caching
+    will not retain the old state, and take a new block only otherwise.
+    Has no effect with speculative decoding."""
     enable_mamba_shared_prefix_checkpoint: bool = False
     """Also register a Mamba checkpoint at the shared-prefix junction --
     where a sibling request was observed to resume -- instead of only at the
@@ -439,6 +464,9 @@ class CacheConfig:
             "prefix_match_unit",
             "enable_mamba_shared_prefix_checkpoint",
             "slab_sharing",
+            "kv_slab_packing",
+            "kv_slab_eviction",
+            "mamba_slab_fetch",
             "user_specified_block_size",
             "_block_size_resolved",
             "_extensible_kv_cache_resolved",

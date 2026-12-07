@@ -295,17 +295,28 @@ def _assign_slabs(
         for group in kv_cache_groups
     ]
 
+    no_packing = vllm_config.cache_config.kv_slab_packing == "none"
+
     def assign(width: int) -> list[KVCacheGroup]:
-        return [
+        groups = [
             replace(group, blocks_per_slab=width // unit) if several else group
             for group, unit, several in zip(kv_cache_groups, units, slabbed)
         ]
+        if no_packing:
+            groups = [_one_block_per_slab(group) for group in groups]
+        return groups
 
     def cost(width: int) -> tuple[Fraction, int]:
         groups = assign(width)
         slab_bytes = _get_kv_cache_bytes_per_block(groups, layout)
+        # Without packing a group's block size depends on the width.
+        held_now = (
+            [group.max_allocated_blocks_per_request(vllm_config) for group in groups]
+            if no_packing
+            else held
+        )
         slabs = sum(
-            (Fraction(n, group.blocks_per_slab) for n, group in zip(held, groups)),
+            (Fraction(n, group.blocks_per_slab) for n, group in zip(held_now, groups)),
             Fraction(),
         )
         return slabs * slab_bytes, slab_bytes
@@ -319,6 +330,27 @@ def _assign_slabs(
     }
     width = min(sorted(widths), key=cost)
     return cost(width)[0], assign(width)
+
+
+def _one_block_per_slab(group: KVCacheGroup) -> KVCacheGroup:
+    """`group` with its `blocks_per_slab` blocks merged into one block of
+    `blocks_per_slab` times the tokens, for `kv_slab_packing="none"`."""
+    k = group.blocks_per_slab
+    if k == 1:
+        return group
+
+    def scale(spec: KVCacheSpec) -> KVCacheSpec:
+        return replace(spec, block_size=spec.block_size * k)
+
+    return replace(
+        group,
+        kv_cache_specs={
+            name: scale(spec) for name, spec in group.kv_cache_specs.items()
+        },
+        unprojected_specs=tuple(map(scale, group.unprojected_specs)),
+        block_size=group.block_size * k,
+        blocks_per_slab=1,
+    )
 
 
 def _get_kv_cache_bytes_per_block(
@@ -459,6 +491,8 @@ def get_kv_cache_config_from_groups(
             vllm_config.cache_config.prefix_cache_retention_interval
         ),
         slab_sharing=vllm_config.cache_config.slab_sharing,
+        kv_slab_eviction=vllm_config.cache_config.kv_slab_eviction,
+        mamba_slab_fetch=vllm_config.cache_config.mamba_slab_fetch,
     )
 
 

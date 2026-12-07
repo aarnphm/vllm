@@ -188,6 +188,8 @@ class KVCacheManager:
                     manager.shared_prefix_checkpoint = True
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
+        # kv_slab_eviction="block": the use stamp of each request, see `SlabPool`.
+        self._slab_use_stamps: dict[str, int] = {}
         # On a shortfall, return the planned primary-pool slabs fulfilled or None.
         self.reclaim_blocks: Callable[[str, int, int, int, int], int | None] | None = (
             None
@@ -553,6 +555,7 @@ class KVCacheManager:
                 "computed tokens to adopt"
             )
 
+        self._set_slab_use_stamp(request.request_id)
         if new_computed_blocks is not None:
             new_computed_block_list = new_computed_blocks.blocks
             if self.retained_hit_group_ids:
@@ -746,7 +749,19 @@ class KVCacheManager:
             request: The request to free the blocks.
 
         """
+        self._set_slab_use_stamp(request.request_id)
+        self._slab_use_stamps.pop(request.request_id, None)
         self.coordinator.free(request)
+
+    def _set_slab_use_stamp(self, request_id: str) -> None:
+        """With kv_slab_eviction="block", stamp the blocks the pool caches or
+        hits next with the request's stamp, drawn on its first allocation."""
+        slab_pool = self.block_pool.slab_pool
+        if slab_pool.by_block_use:
+            stamp = self._slab_use_stamps.get(request_id)
+            if stamp is None:
+                stamp = self._slab_use_stamps[request_id] = slab_pool.new_use_stamp()
+            slab_pool.use_stamp = stamp
 
     def remove_skipped_blocks(
         self,
@@ -908,6 +923,7 @@ class KVCacheManager:
 
         """
         if self.enable_caching:
+            self._set_slab_use_stamp(request.request_id)
             self.coordinator.cache_blocks(request, num_computed_tokens)
 
     def create_kv_cache_blocks(
