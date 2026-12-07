@@ -132,6 +132,7 @@ class KVCacheCoordinator(ABC):
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
             slab_sharing=kv_cache_config.slab_sharing,
+            kv_slab_eviction=kv_cache_config.kv_slab_eviction,
         )
 
         self.single_type_managers = tuple(
@@ -151,6 +152,10 @@ class KVCacheCoordinator(ABC):
             )
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
+        if kv_cache_config.mamba_slab_fetch == "reuse":
+            for manager in self.single_type_managers:
+                if isinstance(manager, MambaManager):
+                    manager.reuse_state_blocks = True
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
         )
