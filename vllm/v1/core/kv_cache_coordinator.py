@@ -131,7 +131,6 @@ class KVCacheCoordinator(ABC):
             enable_kv_cache_events=enable_kv_cache_events,
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
-            slab_sharing=kv_cache_config.slab_sharing,
         )
 
         self.single_type_managers = tuple(

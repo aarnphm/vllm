@@ -1335,10 +1335,8 @@ def new_slab_group(layer=None, blocks_per_slab=1):
     return new_kv_cache_group(["layer"], layer, blocks_per_slab=blocks_per_slab)
 
 
-def new_slab_managers(*groups, num_slabs=8, slab_sharing="exclusive"):
-    pool = BlockPool(
-        num_slabs, enable_caching=True, hash_block_size=2, slab_sharing=slab_sharing
-    )
+def new_slab_managers(*groups, num_slabs=8):
+    pool = BlockPool(num_slabs, enable_caching=True, hash_block_size=2)
     return [
         group.manager_cls(
             group,
@@ -1502,11 +1500,8 @@ def test_slab_admission_counts_slabs_beyond_the_free_blocks_held():
     assert num_slabs(18, 10) == 1
 
 
-@pytest.mark.parametrize(("sharing", "expected"), [("exclusive", 2), ("shared", 1)])
-def test_slab_admission_counts_hit_blocks_of_a_free_slab_once(sharing, expected):
-    (manager,) = new_slab_managers(
-        new_slab_group(blocks_per_slab=4), slab_sharing=sharing
-    )
+def test_slab_admission_counts_hit_blocks_of_a_free_slab_once():
+    (manager,) = new_slab_managers(new_slab_group(blocks_per_slab=4))
     pool = manager.block_pool
     slab_blocks = pool.get_new_blocks(4)
     pool.free_blocks(slab_blocks)
@@ -1521,25 +1516,14 @@ def test_slab_admission_counts_hit_blocks_of_a_free_slab_once(sharing, expected)
     )
 
     assert num_blocks == 2
-    assert (
-        pool.get_num_slabs_to_allocate([(num_blocks, None)], slab_blocks[:2])
-        == expected
-    )
+    assert pool.get_num_slabs_to_allocate([(num_blocks, None)], slab_blocks[:2]) == 2
 
 
-@pytest.mark.parametrize(
-    ("slab_sharing", "expected"),
-    [
-        ("exclusive", [[4], [8, 9], [12, 13], None]),
-        ("shared", [[4], [5, 6], [7, 8], [9, 10, 11]]),
-    ],
-)
-def test_slab_sharing_picks_free_blocks_by_mode(slab_sharing, expected):
-    """Admission accounts for which open slabs the sharing mode can use."""
-    (manager,) = new_slab_managers(
-        new_slab_group(blocks_per_slab=4), num_slabs=4, slab_sharing=slab_sharing
-    )
+def test_slab_admission_matches_blocks_taken_without_a_last_block():
+    """Without a last block, each allocation takes fresh slabs."""
+    (manager,) = new_slab_managers(new_slab_group(blocks_per_slab=4), num_slabs=4)
     pool = manager.block_pool
+    expected = [[4], [8, 9], [12, 13], None]
     for num_blocks, ids in zip((1, 2, 2, 3), expected):
         num_free_slabs = pool.get_num_free_blocks()
         num_slabs = pool.get_num_slabs_to_allocate([(num_blocks, None)], [])
@@ -1552,48 +1536,20 @@ def test_slab_sharing_picks_free_blocks_by_mode(slab_sharing, expected):
         assert block_ids(pool.get_new_blocks(num_blocks)) == ids
 
 
-def test_slab_shared_reuses_a_block_that_left_the_sliding_window():
-    layer = SlidingWindowManager.layer_config(
-        AttentionSpec(block_size=2, num_kv_heads=1, head_size=1, dtype=torch.float32),
-        sliding_window=4,
-    )
-    (manager,) = new_slab_managers(
-        new_slab_group(layer, blocks_per_slab=2), num_slabs=3, slab_sharing="shared"
-    )
-    pool = manager.block_pool
-    assert block_ids(manager.allocate_new_blocks("a", 8, 8)) == [2, 3, 4, 5]
-
-    # Tokens 0-1 leave the window: block 2 is free, though no slab is.
-    manager.remove_skipped_blocks("a", 5)
-    assert pool.get_num_free_blocks() == 0
-
-    assert pool.get_num_slabs_to_allocate([(1, None)], []) == 0
-    assert block_ids(manager.allocate_new_blocks("b", 2, 2)) == [2]
-
-
-@pytest.mark.parametrize(("sharing", "expected"), [("exclusive", 6), ("shared", 2)])
-def test_slab_allocation_with_a_full_last_slab(sharing, expected):
-    (manager,) = new_slab_managers(
-        new_slab_group(blocks_per_slab=2), num_slabs=4, slab_sharing=sharing
-    )
+def test_slab_allocation_with_a_full_last_slab():
+    (manager,) = new_slab_managers(new_slab_group(blocks_per_slab=2), num_slabs=4)
     pool = manager.block_pool
     first, _, _, last = pool.get_new_blocks(4)
     pool.free_blocks([first])
 
-    # The last slab is full. Only shared can use the hole in the first slab.
-    assert pool.get_num_slabs_to_allocate([(1, last)], []) == int(
-        sharing == "exclusive"
-    )
-    assert block_ids(pool.get_new_blocks(1, req_last_block=last)) == [expected]
+    # The last slab is full: the hole in the first slab stays unused.
+    assert pool.get_num_slabs_to_allocate([(1, last)], []) == 1
+    assert block_ids(pool.get_new_blocks(1, req_last_block=last)) == [6]
 
 
-@pytest.mark.parametrize(
-    ("slab_sharing", "expected"),
-    [("exclusive", (2, 0, 0, 0, 2)), ("shared", (1, 0, 1, 0, 1))],
-)
-def test_slab_admission_is_exact_for_groups_sharing_a_pool(slab_sharing, expected):
-    """Two groups of one block pool each take one more block per step: with
-    "exclusive" each fills a slab of its own, with "shared" they fill one."""
+def test_slab_admission_is_exact_for_groups_sharing_a_pool():
+    """Two groups of one block pool each take one more block per step, each
+    in a slab of its own."""
     spec = AttentionSpec(block_size=2, num_kv_heads=1, head_size=1, dtype=torch.float32)
     config = KVCacheConfig(
         num_blocks=5,
@@ -1601,7 +1557,6 @@ def test_slab_admission_is_exact_for_groups_sharing_a_pool(slab_sharing, expecte
         kv_cache_groups=[
             new_kv_cache_group([name], spec, blocks_per_slab=4) for name in "xy"
         ],
-        slab_sharing=slab_sharing,
     )
     coordinator = get_kv_cache_coordinator(
         config,
@@ -1614,7 +1569,7 @@ def test_slab_admission_is_exact_for_groups_sharing_a_pool(slab_sharing, expecte
         hash_block_size=2,
     )
     pool = coordinator.single_type_managers[0].block_pool
-    for num_tokens, expected_num_slabs in zip(range(2, 12, 2), expected):
+    for num_tokens, expected_num_slabs in zip(range(2, 12, 2), (2, 0, 0, 0, 2)):
         num_free_slabs = pool.get_num_free_blocks()
         num_slabs = coordinator.get_num_slabs_to_allocate(
             "a", num_tokens, ([], []), 0, num_tokens - 2, 0, num_tokens
@@ -1651,28 +1606,10 @@ def test_slab_deprioritized_slab_is_reused_before_other_unpinned_slabs():
 
 
 def test_slab_admission_counts_each_free_prefix_block_once():
-    (manager,) = new_slab_managers(
-        new_slab_group(blocks_per_slab=4), num_slabs=2, slab_sharing="shared"
-    )
+    (manager,) = new_slab_managers(new_slab_group(blocks_per_slab=4), num_slabs=2)
     pool = manager.block_pool
     (first,) = pool.get_new_blocks(1)
     hit = pool.blocks[first.block_id + 1]
-    assert pool.get_num_slabs_to_allocate([(2, None)], [hit, hit]) == 0
+    assert pool.get_num_slabs_to_allocate([(2, first)], [hit, hit]) == 0
     pool.touch([hit, hit])
-    assert block_ids(pool.get_new_blocks(2)) == [6, 7]
-
-
-def test_slab_shared_borrows_from_multiple_pools_when_exhausted():
-    (first, second) = new_slab_managers(
-        new_slab_group(blocks_per_slab=4),
-        new_slab_group(blocks_per_slab=2),
-        num_slabs=3,
-        slab_sharing="shared",
-    )
-    pools = (first.block_pool, second.block_pool)
-    for pool in pools:
-        pool.get_new_blocks(1)
-    for pool in pools:
-        assert pool.get_num_free_blocks() == 0
-        assert pool.get_num_slabs_to_allocate([(1, None)], ()) == 0
-        assert len(pool.get_new_blocks(1)) == 1
+    assert block_ids(pool.get_new_blocks(2, req_last_block=first)) == [6, 7]

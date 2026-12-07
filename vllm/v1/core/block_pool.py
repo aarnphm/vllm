@@ -7,7 +7,6 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import Any
 
 import vllm.envs as envs
-from vllm.config.cache import SlabSharing
 from vllm.distributed.kv_events import (
     MEDIUM_GPU,
     AllBlocksCleared,
@@ -263,7 +262,6 @@ class SlabPool:
                 pool.medium,
                 slab_pool=self,
                 blocks_per_slab=blocks_per_slab,
-                slab_sharing=pool.slab_sharing,
             )
         return self.block_pools[blocks_per_slab]
 
@@ -291,8 +289,6 @@ class BlockPool:
         medium: Storage medium reported in KV cache events.
         slab_pool: The slabs to take blocks from, its own by default.
         blocks_per_slab: The number of blocks a slab holds.
-        slab_sharing: Which free blocks of held slabs `get_new_blocks` may
-            hand out, see `CacheConfig.slab_sharing`.
 
     """
 
@@ -308,12 +304,10 @@ class BlockPool:
         *,
         slab_pool: SlabPool | None = None,
         blocks_per_slab: int = 1,
-        slab_sharing: SlabSharing = "exclusive",
     ):
         assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
         self.num_gpu_blocks = num_gpu_blocks
         self.blocks_per_slab = blocks_per_slab
-        self.slab_sharing = slab_sharing
         self.slab_pool = slab_pool or SlabPool(num_gpu_blocks)
         self.slab_pool.block_pools[blocks_per_slab] = self
         self.medium = medium
@@ -860,24 +854,10 @@ class BlockPool:
     def get_new_blocks(
         self, num_blocks: int, req_last_block: KVCacheBlock | None = None
     ) -> list[KVCacheBlock]:
-        """Try the last slab, other open slabs if shared, then fresh slabs."""
-        if (
-            (slab := self._slab_containing(req_last_block)) is not None
-            and slab in self.free_blocks_by_slab
-        ) and (
-            self.slab_sharing == "exclusive"
-            or len(self.free_blocks_by_slab[slab]) >= num_blocks
-        ):
-            return self._allocate_blocks(num_blocks, [slab])
-
-        if self.slab_sharing == "shared" and self.free_blocks_by_slab:
-            slabs = sorted(
-                self.free_blocks_by_slab,
-                key=lambda s: (s != slab, len(self.free_blocks_by_slab[s])),
-            )
-            return self._allocate_blocks(num_blocks, slabs)
-
-        return self._allocate_blocks(num_blocks, [])
+        """Use the free blocks of the slab of `req_last_block`, then fresh slabs."""
+        slab = self._slab_containing(req_last_block)
+        open_slabs = [slab] if slab in self.free_blocks_by_slab else []
+        return self._allocate_blocks(num_blocks, open_slabs)
 
     def _allocate_blocks(
         self, num_blocks: int, open_slabs: list[int]
@@ -1077,16 +1057,6 @@ class BlockPool:
         free_hits = {b.block_id for b in hit_blocks if not (b.is_null or b.ref_cnt)}
         used = Counter(block_id // k for block_id in free_hits)
         pinned_slabs = sum(ref_counts[slab] == 0 for slab in used)
-        if self.slab_sharing == "shared":
-            # Pinning a hit also opens any wholly free slab that contains it.
-            free_slots = (
-                sum(map(len, self.free_blocks_by_slab.values()))
-                + pinned_slabs * k
-                - len(free_hits)
-            )
-            missing = max(0, sum(count for count, _ in demand) - free_slots)
-            return pinned_slabs + cdiv(missing, k)
-
         fresh_slabs = 0
         for count, req_last_block in demand:
             slab = self._slab_containing(req_last_block)
