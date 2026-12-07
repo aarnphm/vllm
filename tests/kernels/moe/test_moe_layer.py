@@ -20,7 +20,6 @@ from typing import get_args
 import pytest
 import torch
 
-import vllm.model_executor.layers.quantization.utils.w8a8_utils
 from tests.kernels.moe.modular_kernel_tools.parallel_utils import (
     ProcessGroupInfo,
     _set_vllm_config,
@@ -210,11 +209,11 @@ def mock_normalize_e4m3fn_to_e4m3fnuz(
 def override_normalize_e4m3fn_to_e4m3fnuz(
     monkeypatch: pytest.MonkeyPatch | None = None,
 ):
+    from vllm.model_executor.layers.quantization import fp8
+    from vllm.model_executor.layers.quantization.utils import w8a8_utils
+
     patch = setattr if monkeypatch is None else monkeypatch.setattr
-    for module in (
-        vllm.model_executor.layers.quantization.utils.w8a8_utils,
-        vllm.model_executor.layers.quantization.fp8,
-    ):
+    for module in (w8a8_utils, fp8):
         patch(module, "normalize_e4m3fn_to_e4m3fnuz", mock_normalize_e4m3fn_to_e4m3fnuz)
 
 
