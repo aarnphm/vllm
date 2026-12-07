@@ -75,10 +75,7 @@ from vllm.config import (
 from vllm.config.cache import (
     CacheDType,
     KVOffloadingBackend,
-    KVSlabEviction,
-    KVSlabPacking,
     MambaDType,
-    MambaSlabFetch,
     PrefixCachingHashAlgo,
     SlabSharing,
 )
@@ -826,9 +823,6 @@ class EngineArgs:
         CacheConfig.enable_mamba_shared_prefix_checkpoint
     )
     slab_sharing: SlabSharing = CacheConfig.slab_sharing
-    kv_slab_packing: KVSlabPacking = CacheConfig.kv_slab_packing
-    kv_slab_eviction: KVSlabEviction = CacheConfig.kv_slab_eviction
-    mamba_slab_fetch: MambaSlabFetch = CacheConfig.mamba_slab_fetch
     replayssm_buffer_len: int = CacheConfig.replayssm_buffer_len
     use_replayssm: bool = CacheConfig.use_replayssm
 
@@ -1466,13 +1460,6 @@ class EngineArgs:
             **cache_kwargs["enable_mamba_shared_prefix_checkpoint"],
         )
         cache_group.add_argument("--slab-sharing", **cache_kwargs["slab_sharing"])
-        cache_group.add_argument("--kv-slab-packing", **cache_kwargs["kv_slab_packing"])
-        cache_group.add_argument(
-            "--kv-slab-eviction", **cache_kwargs["kv_slab_eviction"]
-        )
-        cache_group.add_argument(
-            "--mamba-slab-fetch", **cache_kwargs["mamba_slab_fetch"]
-        )
         cache_group.add_argument(
             "--replayssm-buffer-len", **cache_kwargs["replayssm_buffer_len"]
         )
@@ -2394,9 +2381,6 @@ class EngineArgs:
                 self.enable_mamba_shared_prefix_checkpoint
             ),
             slab_sharing=self.slab_sharing,
-            kv_slab_packing=self.kv_slab_packing,
-            kv_slab_eviction=self.kv_slab_eviction,
-            mamba_slab_fetch=self.mamba_slab_fetch,
             replayssm_buffer_len=self.replayssm_buffer_len,
             use_replayssm=self.use_replayssm,
             kv_offloading_size=self.kv_offloading_size,

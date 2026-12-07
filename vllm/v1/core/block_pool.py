@@ -6,7 +6,8 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import Any
 
-from vllm.config.cache import KVSlabEviction, SlabSharing
+import vllm.envs as envs
+from vllm.config.cache import SlabSharing
 from vllm.distributed.kv_events import (
     MEDIUM_GPU,
     AllBlocksCleared,
@@ -115,23 +116,23 @@ class SlabPool:
     A slab is free once none of its blocks is referenced, and keeps its cached
     blocks until it is taken again.
 
-    With `eviction="block"`, a slab freed with cached blocks (not unpinned)
-    is also keyed by `last_use`: the largest `use_stamp` under which one of
-    its blocks was cached or hit. `KVCacheManager` sets `use_stamp` to the
-    stamp of the request it is serving, drawn from a counter when the request
-    is first allocated, so all blocks of one request share it and a request
-    admitted later has a larger one. When the slab at the head of the free
-    queue is a keyed slab, `take` takes the keyed slab with the smallest key
-    instead, ties by release order (a heap with lazy deletion, O(log n)).
+    A slab freed with cached blocks (not unpinned) is also keyed by `last_use`:
+    the largest `use_stamp` under which one of its blocks was cached or hit.
+    `KVCacheManager` sets `use_stamp` to the stamp of the request it is serving,
+    drawn from a counter when the request is first allocated, so all blocks of
+    one request share it and a request admitted later has a larger one. When the
+    slab at the head of the free queue is a keyed slab, `take` takes the keyed
+    slab with the smallest key instead, ties by release order (a heap with lazy
+    deletion, O(log n)).
+    `VLLM_SLAB_POLICY=legacy` takes the free queue's head.
     """
 
-    def __init__(self, num_slabs: int, eviction: KVSlabEviction = "slab"):
+    def __init__(self, num_slabs: int):
         self.slabs = [KVCacheBlock(idx) for idx in range(num_slabs)]
-        self.eviction = eviction
-        self.by_block_use = eviction == "block"
-        # eviction="block": use time of each slab, and the heap of the free
-        # slabs keyed by it. `heap_seqs[s]` is the sequence number of slab
-        # s's live heap entry, 0 if it has none.
+        self.by_block_use = envs.VLLM_SLAB_POLICY != "legacy"
+        # Use time of each slab, and the heap of the free slabs keyed by it.
+        # `heap_seqs[s]` is the sequence number of slab s's live heap entry, 0
+        # if it has none.
         self.last_use = [0] * num_slabs
         self.use_clock = 0
         self.use_stamp = 0
@@ -263,7 +264,6 @@ class SlabPool:
                 slab_pool=self,
                 blocks_per_slab=blocks_per_slab,
                 slab_sharing=pool.slab_sharing,
-                kv_slab_eviction=self.eviction,
             )
         return self.block_pools[blocks_per_slab]
 
@@ -293,9 +293,6 @@ class BlockPool:
         blocks_per_slab: The number of blocks a slab holds.
         slab_sharing: Which free blocks of held slabs `get_new_blocks` may
             hand out, see `CacheConfig.slab_sharing`.
-        kv_slab_eviction: Which free cached slab is taken first, see
-            `CacheConfig.kv_slab_eviction`. Only read when the pool creates
-            its own `slab_pool`.
 
     """
 
@@ -312,13 +309,12 @@ class BlockPool:
         slab_pool: SlabPool | None = None,
         blocks_per_slab: int = 1,
         slab_sharing: SlabSharing = "exclusive",
-        kv_slab_eviction: KVSlabEviction = "slab",
     ):
         assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
         self.num_gpu_blocks = num_gpu_blocks
         self.blocks_per_slab = blocks_per_slab
         self.slab_sharing = slab_sharing
-        self.slab_pool = slab_pool or SlabPool(num_gpu_blocks, kv_slab_eviction)
+        self.slab_pool = slab_pool or SlabPool(num_gpu_blocks)
         self.slab_pool.block_pools[blocks_per_slab] = self
         self.medium = medium
         self.enable_caching = enable_caching

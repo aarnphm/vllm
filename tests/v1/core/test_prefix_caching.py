@@ -6793,13 +6793,17 @@ def test_mamba_sparse_retention_caches_decode_resume_state_on_free(lookahead):
     assert [len(blocks) for blocks in computed_blocks.blocks] == [6, 6]
 
 
+@pytest.mark.parametrize("slab_policy", ["builtin", "legacy"])
 @pytest.mark.parametrize("lookahead", [0, 1])
 @pytest.mark.parametrize("fa_block_size,dcp", [(16, 1), (16, 8), (128, 1)])
 def test_mamba_decode_retains_only_latest_common_boundary(
-    fa_block_size, dcp, lookahead
+    fa_block_size, dcp, lookahead, slab_policy, monkeypatch
 ):
     """A replay reaches the last full attention boundary after newer, unusable
-    Mamba boundaries were crossed, without holding their intermediate states."""
+    Mamba boundaries were crossed, without holding their intermediate states.
+    Without speculative blocks the state past the last boundary is written in
+    place, so a third block is held only with `VLLM_SLAB_POLICY=legacy`."""
+    monkeypatch.setenv("VLLM_SLAB_POLICY", slab_policy)
     mamba_block_size, hash_block_size = 16, 4
     config = _make_hybrid_kv_cache_config(16, 200, ["full", "mamba"])
     _replace_group(config, 0, block_size=fa_block_size)
@@ -6852,7 +6856,8 @@ def test_mamba_decode_retains_only_latest_common_boundary(
         num_hash_lookahead_tokens=lookahead,
     )
     assert manager.get_computed_blocks(req1)[1] == resume
-    assert peak == (2 if alignment == mamba_block_size else 3) + lookahead
+    in_place = slab_policy == "builtin" and not lookahead
+    assert peak == (2 if alignment == mamba_block_size or in_place else 3) + lookahead
     assert req0.num_computed_tokens - resume < alignment
     assert all(block.ref_cnt == 0 for block in manager.block_pool.blocks)
 
@@ -7675,6 +7680,38 @@ def test_slab_cached_slab_is_evicted_whole_when_reused():
     assert blocks is not None and blocks.get_block_ids() == ([4],)
     assert all(block.block_hash is None for block in cached_blocks)
     assert pool.get_cached_block(req_a.block_hashes[3], [0]) is None
+
+
+@pytest.mark.parametrize("slab_policy", ["builtin", "legacy"])
+def test_slab_reuses_the_cached_slab_used_longest_ago(slab_policy, monkeypatch):
+    """B is admitted first and freed last; A's prefix was hit after B was
+    admitted. The new request takes B's cached slab, or the slab released
+    first with `VLLM_SLAB_POLICY=legacy`."""
+    monkeypatch.setenv("VLLM_SLAB_POLICY", slab_policy)
+    manager = make_slab_kv_cache_manager(num_slabs=4)
+    prompt_a = [i for i in range(4) for _ in range(16)]
+    prompt_b = [i for i in range(4, 8) for _ in range(16)]
+    req_b = make_request("b", prompt_b, 16, sha256)
+    assert manager.allocate_slots(req_b, 64).get_block_ids() == ([4, 5, 6, 7],)
+    req_a = make_request("a", prompt_a, 16, sha256)
+    assert manager.allocate_slots(req_a, 64).get_block_ids() == ([8, 9, 10, 11],)
+    manager.free(req_a)
+    req_c = make_request("c", prompt_a, 16, sha256)
+    hit, num_hit_tokens, _ = manager.get_computed_blocks(req_c)
+    assert manager.allocate_slots(req_c, 64 - num_hit_tokens, num_hit_tokens, hit)
+    manager.free(req_c)
+    manager.free(req_b)
+
+    req_d = make_request("d", [9] * 128, 16, sha256)
+    blocks = manager.allocate_slots(req_d, 128)
+    taken = [4, 5, 6, 7] if slab_policy == "builtin" else [8, 9, 10, 11]
+    assert blocks.get_block_ids() == ([12, 13, 14, 15, *taken],)
+    manager.free(req_d)
+    hits = [
+        manager.get_computed_blocks(make_request(name, prompt, 16, sha256))[1]
+        for name, prompt in (("a2", prompt_a), ("b2", prompt_b))
+    ]
+    assert hits == ([48, 0] if slab_policy == "builtin" else [0, 48])
 
 
 def test_slab_cached_slab_is_not_counted_as_uncached():

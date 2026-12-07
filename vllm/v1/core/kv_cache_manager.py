@@ -189,7 +189,7 @@ class KVCacheManager:
         self.block_pool = self.coordinator.block_pool
         self.slab_pool = self.block_pool.slab_pool
         self.reclaim_blocks: Callable[[str, int, int, int, int], bool] | None = None
-        # kv_slab_eviction="block": the use stamp of each request, see `SlabPool`.
+        # The use stamp of each request, see `SlabPool`.
         self._slab_use_stamps: dict[str, int] = {}
         self.retained_hit_group_ids = tuple(
             manager.kv_cache_group_id
@@ -728,8 +728,8 @@ class KVCacheManager:
         self.coordinator.free(request)
 
     def _set_slab_use_stamp(self, request_id: str) -> None:
-        """With kv_slab_eviction="block", stamp the blocks the pool caches or
-        hits next with the request's stamp, drawn on its first allocation."""
+        """Stamp the blocks the pool caches or hits next with the request's
+        stamp, drawn on its first allocation, see `SlabPool`."""
         slab_pool = self.block_pool.slab_pool
         if slab_pool.by_block_use:
             stamp = self._slab_use_stamps.get(request_id)

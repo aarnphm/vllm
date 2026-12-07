@@ -7,6 +7,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
+import vllm.envs as envs
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
 from vllm.utils.math_utils import cdiv, round_down
@@ -1959,8 +1960,7 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         self.cached_blocks_this_step: set[BlockHashWithGroupId] = set()
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
-        # `CacheConfig.mamba_slab_fetch == "reuse"`, set by the coordinator.
-        self.reuse_state_blocks = False
+        self.reuse_state_blocks = envs.VLLM_SLAB_POLICY != "legacy"
         if self.prefix_caching:
             # Prompt length of each request whose blocks were cached once.
             self._num_prompt_tokens: dict[str, int] = {}
@@ -2254,9 +2254,9 @@ class MambaManager(SingleTypeKVCacheManager):
         )
 
     def _reusable_state_block(self, request_id: str) -> KVCacheBlock | None:
-        """With `reuse_state_blocks`, the running request's last state block
-        if nothing will keep the state at its block end, so the state after
-        the boundary may overwrite it in place; else None."""
+        """The running request's last state block if nothing will keep the
+        state at its block end, so the state after the boundary may overwrite
+        it in place; else None. `VLLM_SLAB_POLICY=legacy` takes a new block."""
         if (
             not self.reuse_state_blocks
             or not self.prefix_caching

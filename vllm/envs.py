@@ -282,6 +282,7 @@ if TYPE_CHECKING:
         | None
     ) = None
     VLLM_SSM_CONV_STATE_LAYOUT: Literal["SD", "DS"] | None = None
+    VLLM_SLAB_POLICY: Literal["builtin", "legacy"] = "builtin"
     VLLM_COMPUTE_NANS_IN_LOGITS: bool = False
     VLLM_RAISE_ON_LOGIT_NANS: bool = False
     VLLM_CONFIDENTIAL_COMPUTE: str | None = None
@@ -2072,6 +2073,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SSM_CONV_STATE_LAYOUT": env_with_choices(
         "VLLM_SSM_CONV_STATE_LAYOUT", None, ["SD", "DS"]
     ),
+    # Benchmark A/B only. "legacy": free slabs are taken in release order and
+    # a Mamba state crossing a block boundary always takes a new block.
+    "VLLM_SLAB_POLICY": env_with_choices(
+        "VLLM_SLAB_POLICY", "builtin", ["builtin", "legacy"]
+    ),
     # Enable checking whether the generated logits contain NaNs,
     # indicating corrupted output. Useful for debugging low level bugs
     # or bad hardware but it may add compute overhead.
@@ -2683,6 +2689,8 @@ def compile_factors() -> dict[str, object]:
         "VLLM_REQUEST_BODY_LOG_LEVEL",
         # Where Engram host tables live; the GPU views and graphs are the same.
         "VLLM_ROCM_ENGRAM_HIP_VMM",
+        # Scheduler-side slab policy.
+        "VLLM_SLAB_POLICY",
     }
 
     from vllm.config.utils import normalize_value

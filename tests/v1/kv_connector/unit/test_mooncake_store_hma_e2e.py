@@ -499,9 +499,6 @@ def _plan_kv_caches(groups, layout: KVCacheLayout, num_blocks: int, model: str):
             get_resolved_kv_cache_layout=lambda: layout,
             prefix_cache_retention_interval=None,
             slab_sharing="exclusive",
-            kv_slab_packing="auto",
-            kv_slab_eviction="slab",
-            mamba_slab_fetch="fresh",
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
     )
