@@ -2253,7 +2253,9 @@ class MambaManager(SingleTypeKVCacheManager):
             default=0,
         )
 
-    def _reusable_state_block(self, request_id: str) -> KVCacheBlock | None:
+    def _reusable_state_block(
+        self, request_id: str, num_tokens: int
+    ) -> KVCacheBlock | None:
         """The running request's last state block if nothing will keep the
         state at its block end, so the state after the boundary may overwrite
         it in place; else None. `VLLM_SLAB_POLICY=legacy` takes a new block."""
@@ -2276,11 +2278,15 @@ class MambaManager(SingleTypeKVCacheManager):
             return None
         if idx == self._decode_resume_blocks.get(request_id):
             return None
-        if (
-            self.keep_decode_resume_state
-            and idx >= num_prompt_tokens // self.block_size
-            and (idx + 1) * self.block_size % self.scheduler_block_size == 0
+        block_end = (idx + 1) * self.block_size
+        if idx >= num_prompt_tokens // self.block_size and (
+            num_tokens > block_end + 1
+            or (
+                self.keep_decode_resume_state
+                and block_end % self.scheduler_block_size == 0
+            )
         ):
+            # A step past the block end in decode saves the state there, and
             # `cache_blocks_on_free` may cache it as the decode resume state.
             return None
         return block
@@ -2345,7 +2351,7 @@ class MambaManager(SingleTypeKVCacheManager):
             if num_table_new_blocks > 0:
                 table_cap = 1 if blocks_allocated else 1 + self.num_speculative_blocks
                 num_table_new_blocks = min(num_table_new_blocks, table_cap)
-                if self._reusable_state_block(request_id) is not None:
+                if self._reusable_state_block(request_id, num_tokens) is not None:
                     # The new state goes in the block of the old one.
                     num_table_new_blocks -= 1
 
@@ -2399,7 +2405,7 @@ class MambaManager(SingleTypeKVCacheManager):
             blocks_allocated = request_id in self._allocated_block_reqs
 
             if num_required_blocks > prev_block_len:
-                reused = self._reusable_state_block(request_id)
+                reused = self._reusable_state_block(request_id, num_tokens)
                 # Record the last state block
                 if blocks_allocated:
                     # We always save the running state at the last
