@@ -908,6 +908,37 @@ def test_hisparse_import_promotion_keeps_cached_prefixes():
     assert num_computed == num_tokens - HISPARSE_BLOCK_SIZE
 
 
+def test_hisparse_import_promotion_preserves_cached_blocks_in_open_slabs():
+    config = make_hisparse_kv_cache_config(64, 64)
+    for group in config.kv_cache_groups[1:]:
+        group.blocks_per_slab = 4
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=HISPARSE_BLOCK_SIZE,
+    )
+    n = 8 * HISPARSE_BLOCK_SIZE
+    imported = make_request("import", list(range(n + 1)), HISPARSE_BLOCK_SIZE, sha256)
+    assert allocate_external_prefix(manager, imported, n + 1) is not None
+
+    prefix = make_request("prefix", list(range(n, 2 * n)), HISPARSE_BLOCK_SIZE, sha256)
+    assert _allocate_scheduled(manager, prefix, n) is not None
+    _publish_hisparse_pages(manager)
+    coordinator = get_hisparse_coordinator(manager)
+    pool = coordinator.gpu_pool
+    indexer = manager.get_blocks("prefix").blocks[1]
+    pool.touch(indexer[:1])
+    manager.free(prefix)
+    assert indexer[0].block_id // 4 in pool.free_blocks_by_slab
+    assert all(pool.get_cached_block(h, [1]) for h in prefix.block_hashes)
+
+    coordinator.finish_host_import("import", failed=False)
+    assert all(_resident_block_ids(manager, "import"))
+    assert all(pool.get_cached_block(h, [1]) for h in prefix.block_hashes)
+    pool.free_blocks(indexer[:1])
+
+
 def test_hisparse_aborted_promotion_keeps_pages_until_restored():
     """An abort cannot recycle GPU pages a queued promotion still writes."""
     manager = make_hisparse_kv_cache_manager(256, 16)
@@ -964,6 +995,37 @@ def test_hisparse_keeps_resident_pages_until_hot_buffer_is_allocated(enable_cach
     assert "first" in coordinator.take_residency_updates(["first"])
 
 
+def test_hisparse_reusing_half_a_slab_keeps_its_sibling_resident():
+    config = make_hisparse_kv_cache_config(16, 16)
+    config.kv_cache_groups[2:] = [
+        replace(group, blocks_per_slab=2) for group in config.kv_cache_groups[2:]
+    ]
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=128,
+        hash_block_size=HISPARSE_BLOCK_SIZE,
+        enable_caching=True,
+    )
+    tokens = 5 * HISPARSE_BLOCK_SIZE
+    request = make_request("packed", list(range(tokens)), HISPARSE_BLOCK_SIZE, sha256)
+    assert _allocate_scheduled(manager, request, tokens) is not None
+    _publish_hisparse_pages(manager)
+    coordinator = get_hisparse_coordinator(manager)
+    assert coordinator.get_num_reclaimable_slabs("packed") == 1
+    coordinator.hot_managers[0].preallocate("packed")
+    coordinator.update_residency("packed")
+
+    # Pages 2 and 3 occupy one slab. Page 3 is still in the active tail.
+    row = coordinator.resident_managers[0].get_residency_row("packed")
+    old, sibling = row[2:4]
+    pool = coordinator.gpu_pool
+    free = pool.slab_pool.get_num_free_slabs()
+    assert (old.ref_cnt, sibling.ref_cnt) == (0, 1)
+    assert pool.get_new_blocks(1, pool.blocks[old.block_id - 1]) == [old]
+    assert pool.slab_pool.get_num_free_slabs() == free
+    assert _resident_block_ids(manager, "packed")[2:4] == [0, sibling.block_id]
+
+
 @pytest.mark.parametrize("packed_indexer", [False, True])
 def test_hisparse_hot_transition_reclaims_pages_before_next_prefill_chunk(
     packed_indexer,
@@ -1015,7 +1077,7 @@ def test_hisparse_hot_transition_reclaims_pages_before_next_prefill_chunk(
     gross_budget = indexer_slabs + 4 * num_resident_groups
     assert 2 * num_resident_groups <= free < gross_budget
     reclaimable = (4 - len(shared_pages)) * num_resident_groups
-    assert coordinator.get_num_reclaimable_blocks(request.request_id) == reclaimable
+    assert coordinator.get_num_reclaimable_slabs(request.request_id) == reclaimable
 
     # Leave headroom in the packed case so admission must credit preallocated Hot.
     reserved = 3 if packed_indexer else 0
@@ -1067,7 +1129,7 @@ def test_hisparse_reclaim_must_fund_full_sequence(shared_pages, admitted):
     for hot in coordinator.hot_managers:
         hot.require_hot(request.request_id)
     assert manager.block_pool.get_num_free_blocks() == 10
-    assert coordinator.get_num_reclaimable_blocks(request.request_id) == 12 - 3 * len(
+    assert coordinator.get_num_reclaimable_slabs(request.request_id) == 12 - 3 * len(
         shared_pages
     )
 
@@ -7684,8 +7746,9 @@ def test_slab_cached_slab_is_evicted_whole_when_reused():
 @pytest.mark.parametrize("slab_policy", ["builtin", "legacy"])
 def test_slab_reuses_the_cached_slab_used_longest_ago(slab_policy, monkeypatch):
     """B is admitted first and freed last; A's prefix was hit after B was
-    admitted. The new request takes B's cached slab, or the slab released
-    first with `VLLM_SLAB_POLICY=legacy`."""
+    admitted. C's one new block skips A's cached last block and opens slab 12.
+    The new request takes B's cached slab first, or the slab released first
+    with `VLLM_SLAB_POLICY=legacy`."""
     monkeypatch.setenv("VLLM_SLAB_POLICY", slab_policy)
     manager = make_slab_kv_cache_manager(num_slabs=4)
     prompt_a = [i for i in range(4) for _ in range(16)]
@@ -7703,8 +7766,12 @@ def test_slab_reuses_the_cached_slab_used_longest_ago(slab_policy, monkeypatch):
 
     req_d = make_request("d", [9] * 128, 16, sha256)
     blocks = manager.allocate_slots(req_d, 128)
-    taken = [4, 5, 6, 7] if slab_policy == "builtin" else [8, 9, 10, 11]
-    assert blocks.get_block_ids() == ([12, 13, 14, 15, *taken],)
+    taken = (
+        [4, 5, 6, 7, 12, 13, 14, 15]
+        if slab_policy == "builtin"
+        else [12, 13, 14, 15, 8, 9, 10, 11]
+    )
+    assert blocks.get_block_ids() == (taken,)
     manager.free(req_d)
     hits = [
         manager.get_computed_blocks(make_request(name, prompt, 16, sha256))[1]
@@ -7720,7 +7787,7 @@ def test_slab_cached_slab_is_not_counted_as_uncached():
     manager.free(req_a)
 
     # Two never-used slabs come before the one whose blocks are cached.
-    assert manager.block_pool.get_num_uncached_free_blocks(limit=3) == 2
+    assert manager.slab_pool.get_num_uncached_free_slabs(limit=3) == 2
 
 
 def test_slab_admission_rejects_more_slabs_than_are_free():
@@ -7731,6 +7798,41 @@ def test_slab_admission_rejects_more_slabs_than_are_free():
     assert manager.block_pool.get_num_free_blocks() == 2
     assert manager.allocate_slots(req, 8 * 16) is not None
     assert manager.block_pool.get_num_free_blocks() == 0
+
+
+def test_slab_chunked_prefill_completes_at_capacity(tmp_path):
+    from .utils import create_scheduler
+
+    (tmp_path / "config.json").write_text(
+        '{"architectures": ["OPTForCausalLM"], "model_type": "opt"}'
+    )
+    template = create_scheduler(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_model_len=128,
+        max_num_batched_tokens=80,
+        max_num_seqs=1,
+        num_blocks=3,
+    )
+    config = make_kv_cache_config(16, 3)
+    config.kv_cache_groups = [
+        replace(g, blocks_per_slab=4) for g in config.kv_cache_groups
+    ]
+    scheduler = Scheduler(
+        vllm_config=template.vllm_config,
+        kv_cache_config=config,
+        block_size=16,
+        collect_stats=True,
+        structured_output_manager=template.structured_output_manager,
+    )
+    request = make_request("a", list(range(112)), 16, sha256)
+    scheduler.add_request(request)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"a": 80}
+    scheduler.update_from_output(
+        first, ModelRunnerOutput(req_ids=["a"], sampled_token_ids=[[]])
+    )
+    assert scheduler.schedule().num_scheduled_tokens == {"a": 32}
 
 
 def test_slab_admission_admits_blocks_the_request_already_holds():

@@ -2958,6 +2958,10 @@ class SinkFullAttentionManager(FullAttentionManager):
         assert sink_len > 0 and sink_len % self.block_size == 0
 
 
+class HiSparseIndexerManager(FullAttentionManager):
+    """Full-attention allocation with a separate block table for the device indexer."""
+
+
 class HiSparseSourceManager(FullAttentionManager):
     """Host-tier manager with a private pool; publishes hashes once durable.
 
@@ -3035,7 +3039,7 @@ class HiSparseSourceManager(FullAttentionManager):
             num_tokens_main_model,
         )
         required = self.block_pool.get_num_slabs_to_allocate(
-            [(num_blocks, self.last_block(request_id))], new_computed_blocks
+            [num_blocks], new_computed_blocks
         )
         # Host blocks come from a private pool, so they never count against
         # the GPU pool. Use the same admission sentinel as Mamba instead.
@@ -3132,6 +3136,10 @@ class _HiSparseAuxiliaryManager(SingleTypeKVCacheManager):
 
     coordinator: "HiSparseCoordinator | None" = None
     zeroes_new_blocks: ClassVar[bool] = False
+
+    @classmethod
+    def can_share_block_table(cls, specs: Sequence[KVCacheSpec]) -> bool:
+        return len(set(specs)) == 1
 
     @classmethod
     def prefix_cacheable(cls, config: ManagerConfig) -> bool:

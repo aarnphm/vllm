@@ -10,7 +10,7 @@ from enum import IntEnum, StrEnum, unique
 from fractions import Fraction
 from functools import cached_property
 from math import prod
-from typing import TYPE_CHECKING, NamedTuple, Self
+from typing import TYPE_CHECKING, ClassVar, NamedTuple, Self
 
 import torch
 
@@ -194,6 +194,9 @@ class ManagerConfig:
 @dataclass(frozen=True)
 class KVCacheSpec:
     """A base class for specifying the KV cache format of one layer."""
+
+    # Groups containing these specs share a byte stride between consecutive blocks.
+    requires_shared_block_stride: ClassVar[bool] = False
 
     # number of tokens in a block
     block_size: int
@@ -500,6 +503,7 @@ def create_kv_cache_views(
 class HiSparsePageSpec(KVCacheSpec):
     """Raw pages HiSparse lays out itself (hot and GPU-resident caches)."""
 
+    requires_shared_block_stride: ClassVar[bool] = True
     page_size: int
 
     @property
