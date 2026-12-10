@@ -127,8 +127,15 @@ class PoolAccounting:
         self.stranded_by_k: dict = {}  # k -> [stranded bytes summed over steps, steps]
         self.slabbed = any(g["k"] > 1 for g in groups)
         if not self.slabbed:
+            # One block pool, or (#71224 ff712a5908 and later) one pool per
+            # group over a shared SlabPool, whose free count is global.
             self.pool0 = mgrs[0].block_pool
-            assert all(m.block_pool is self.pool0 for m in mgrs)
+            sp0 = getattr(self.pool0, "slab_pool", None)
+            assert all(
+                m.block_pool is self.pool0
+                or (sp0 is not None and m.block_pool.slab_pool is sp0)
+                for m in mgrs
+            )
             self._count_cached_blocks(U)
             return
         self.slab_pool = slab_pool = km.coordinator.block_pool.slab_pool

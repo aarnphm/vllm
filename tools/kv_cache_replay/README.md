@@ -27,14 +27,13 @@ Only the config files are downloaded.
 The summary goes to `--out` as JSON, and a short version is printed.
 
 To compare commits, give `compare` a checkout and one `--arm NAME=REF[+PATCH]` per arm.
-Each arm gets a detached worktree under `--work-dir` (kept and reused), with the patch applied by `git apply`.
-The arguments after `--` go to `run` for every arm.
+Each arm gets a detached worktree with the patch applied by `git apply`, and the arguments after `--` go to `run` for every arm.
 
 ```bash
 python -m tools.kv_cache_replay compare --repo ~/vllm \
     --arm main=3b3ffc977c \
     --arm head=c7459d433a \
-    --arm evb=c7459d433a+evict_block_first.diff \
+    --arm evb=c7459d433a+tools/kv_cache_replay/examples/evict_block_first.diff \
     -- --model Qwen/Qwen3.8-Flash-Next --tp 2 --kv-cache-layout BLNHC \
        --trace agentx-longtail --kv-gib x1.5 --closed-loop 64 --max-requests 1000
 ```
@@ -47,10 +46,20 @@ evb   c7459d433a   13.6          310  56617       1.545  968/1000    27556      
 ```
 
 The first arm is the base of the `steps/base` column.
-Here `evict_block_first.diff` swaps `evict_slab` and `evict_block` in the exclusive slab policy list of #71224.
+The `head` and `evb` arms are #71224, which splits the KV cache pool into slabs: a slab is a fixed-size chunk of the pool that holds `blocks_per_slab` blocks of one KV cache group.
+`examples/evict_block_first.diff` swaps `evict_slab` and `evict_block` in the exclusive slab policy list of `BlockPool.select_blocks`.
 The two #71224 arms take about the same number of steps, but `evb` preempts about half as often, and preemptions are what predict GPU throughput (see Metrics).
+`finished` is 968 of 1000 because 32 requests of this trace are longer than the model's `max_model_len`; they are skipped and counted in `skipped_too_long`.
+
 Arms run one at a time unless `--jobs` says otherwise.
 Each arm writes `<arm>.json` and `<arm>.log` to `--out-dir`, and the table goes to `table.txt` there.
+By default `--out-dir` is a new directory under `~/.cache/vllm/kv_cache_replay/compare/`, and the command prints its path.
+
+The arm worktrees are registered in the repository given by `--repo` and live under `--work-dir` (by default `~/.cache/vllm/kv_cache_replay/worktrees`).
+`compare` never touches the repository's own working tree.
+A worktree is reused by later runs with the same commit and patch; the patch's SHA-256 is recorded in the worktree's git directory, and a worktree made with a different patch is refused.
+If `git apply` fails, the worktree is removed and the run stops with git's message.
+To remove the arm worktrees, run `compare --clean` with the same `--repo` and `--work-dir`, or run `git worktree remove <path>` for each one and then `git worktree prune`.
 
 ## Pool sizing
 
@@ -62,6 +71,7 @@ For each window it adds up the unique prompt tokens, where a segment that severa
 That sum is multiplied by the full attention bytes per token.
 Each request's sliding window bytes are added, and so is one state per request for every Mamba group.
 The peak over all windows is the need, and the pool gets F times the need.
+With `--pp`, each stage counts only its own layers, and every rank gets F times the largest stage's need, since `get_kv_cache_configs` gives every worker the same memory.
 Page sizes are taken without layout padding, so every tree gets the same number of bytes for the same model and trace.
 The JSON records the need and its parts under `sizing`.
 
@@ -71,6 +81,7 @@ If the pool cannot hold one request of the model's `max_model_len`, the tool pla
 ## Metrics
 
 `preemptions` comes first because it is the number that tracks GPU throughput.
+On GB300 (TP4, 64 requests in flight, the KV cache pool fixed at 16 to 24 GiB), the output tokens per second of five #71224 variants followed their preemption counts in this replay, while the replay's step counts ranked the plain exclusive variant best and it was the slowest on the GPU.
 When a request is preempted, its KV cache is freed and its prefill is computed again later, in chunks next to other work.
 A step of the replay costs the same whether it holds a recomputed prefill or not, so `steps` understates what a preemption costs on a GPU.
 Two arms with close step counts and very different preemption counts will not run at the same speed.

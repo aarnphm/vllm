@@ -20,7 +20,9 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
-SCHEMA = "slab-atlas-trace/1"
+SCHEMA = "kv-cache-replay-trace/1"
+# Schemas `load` reads: earlier names of the same format.
+READABLE_SCHEMAS = (SCHEMA, "slab-atlas-trace/1")
 
 
 class TraceRequest(NamedTuple):
@@ -69,7 +71,13 @@ def resolve(spec: str, trace_dir: Path) -> Path:
 
 
 def load(path: Path, max_requests: int | None = None) -> list[TraceRequest]:
-    """The first `max_requests` lines of a trace, sorted by arrival."""
+    """The first `max_requests` lines of a trace, sorted by arrival. A
+    `.meta.json` next to it, if there is one, must name a readable schema."""
+    meta = path.parent / (path.name.split(".jsonl")[0] + ".meta.json")
+    if meta.exists():
+        schema = json.loads(meta.read_text()).get("schema")
+        if schema not in READABLE_SCHEMAS:
+            raise ValueError(f"{path}: schema {schema!r}, expected {SCHEMA!r}")
     rows = []
     with gzip.open(path, "rt") if path.suffix == ".gz" else open(path) as f:
         for line in f:

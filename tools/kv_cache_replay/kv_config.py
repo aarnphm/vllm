@@ -209,20 +209,44 @@ def scheduler_kv_cache_config(p: Plan, cfgs: list):
 
 
 def closed_loop_need(rows: list, n: int, p: Plan) -> dict:
-    """Peak KV bytes of `n` requests in flight in trace order: the most, over
-    every window of n consecutive requests that fit max_model_len, of the
-    unique prompt tokens (a shared prefix counts once) plus every output token,
-    times the full-attention bytes per token, plus each request's sliding
-    window, plus one state per request per Mamba group. Unpadded page bytes, so
-    every tree gets the same number for the same model."""
+    """Peak KV bytes one rank needs for `n` requests in flight in trace order.
+
+    For each PP stage, the most, over every window of n consecutive requests
+    that fit max_model_len, of the unique prompt tokens (a shared prefix counts
+    once) plus every output token, times the stage's full-attention bytes per
+    token, plus each request's sliding window, plus one state per request per
+    Mamba group. Every rank gets the same budget, so the need is the largest
+    stage's. Unpadded page bytes, so every tree gets the same number for the
+    same model."""
     vc = p.vllm_config
     mml = vc.model_config.max_model_len
     dcp = vc.parallel_config.decode_context_parallel_size
     reqs = [(r.segments, r.output_len) for r in rows if r.num_tokens <= mml]
+    stages = [
+        _window_need(reqs, n, *_bytes_per_token(p.groups, set(layers), dcp))
+        for layers in p.stage_layer_configs
+    ]
+    need = max(stages, key=lambda x: x["need_bytes"])
+    return dict(
+        need,
+        stage=stages.index(need),
+        need_bytes_by_stage=[x["need_bytes"] for x in stages],
+        window=n,
+        requests_that_fit=len(reqs),
+    )
+
+
+def _bytes_per_token(groups: list, layers: set, dcp: int):
+    """(full-attention bytes per token, state bytes per request, sliding
+    windows as (tokens, bytes per token)) of the `layers` of one stage."""
     full = state = 0.0
     swa = []
-    for g in p.groups:
-        page = sum(unpadded(s) for s in g.kv_cache_specs.values())
+    for g in groups:
+        page = sum(
+            unpadded(s) for name, s in g.kv_cache_specs.items() if name in layers
+        )
+        if not page:
+            continue
         tokens_per_block = g.block_size * (
             dcp if getattr(g, "dcp_sharded", False) else 1
         )
@@ -236,6 +260,10 @@ def closed_loop_need(rows: list, n: int, p: Plan) -> dict:
             swa.append((window + tokens_per_block, page / tokens_per_block))
         else:
             full += page / tokens_per_block
+    return full, state, swa
+
+
+def _window_need(reqs: list, n: int, full: float, state: float, swa: list) -> dict:
     count: dict = {}
     uniq = outs = swa_bytes = best = 0.0
     win: deque = deque()
@@ -264,6 +292,4 @@ def closed_loop_need(rows: list, n: int, p: Plan) -> dict:
         full_bytes_per_token=full,
         state_bytes_per_request=state,
         swa=swa,
-        window=n,
-        requests_that_fit=len(reqs),
     )
