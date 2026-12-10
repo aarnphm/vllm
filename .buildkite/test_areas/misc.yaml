@@ -901,6 +901,8 @@ steps:
   - tools/pre_commit/check_dead_code.py
   - tools/pre_commit/dead_code_allowlist.txt
   - tests/tools/test_check_dead_code.py
+  - tools/kv_cache_replay/
+  - tests/tools/test_kv_cache_replay.py
   - tools/pre_commit/check_github_actions_pins.py
   - tools/use_existing_torch.py
   - tests/tools/test_dependency_pins.py
@@ -927,6 +929,7 @@ steps:
   - pytest -v -s tests/tools/test_check_trust_remote_code.py
   - pytest -v -s tests/tools/test_check_dead_code.py
   - pytest -v -s tests/tools/test_dependency_pins.py
+  - pytest -v -s tests/tools/test_kv_cache_replay.py
 
 - label: ":computer: (CPU) Reasoning + Renderers"
   key: cpu-reasoning-renderers
