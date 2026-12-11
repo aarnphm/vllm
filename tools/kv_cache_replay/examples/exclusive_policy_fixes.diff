@@ -1,0 +1,61 @@
+diff --git a/vllm/v1/core/block_pool.py b/vllm/v1/core/block_pool.py
+index 72a1e36e89..9accb79933 100644
+--- a/vllm/v1/core/block_pool.py
++++ b/vllm/v1/core/block_pool.py
+@@ -933,6 +933,33 @@ class BlockPool:
+                 return None
+             return take_slab(allow_eviction=allow_eviction)
+ 
++        oldest_cached_release: list[int | None] = []
++
++        def evict_stranded() -> Sequence[int] | None:
++            """The oldest cached free block of a held slab, if it was released
++            before the oldest cached free slab: slab-sized groups can only
++            evict free slabs, and stranded blocks are out of their reach."""
++            if not oldest_cached_release:
++                oldest_cached_release.append(
++                    next(
++                        (
++                            self.slab_pool.last_release[slab.block_id]
++                            for slab in self.slab_pool.free_slab_queue
++                            if slab.block_id not in already_selected_slabs
++                            and self.slab_pool.cached_counts[slab.block_id]
++                        ),
++                        None,
++                    )
++                )
++            cutoff = oldest_cached_release[0]
++            if cutoff is None:
++                return None
++            for i, (evict, age) in candidates.items():
++                if not evict or i in selected_block_ids:
++                    continue
++                return (i,) if age < cutoff else None
++            return None
++
+         successor = take_successor
+         evict_block = partial(take_block, allow_eviction=True)
+         evict_slab = partial(take_slab, allow_eviction=True)
+@@ -942,9 +969,9 @@ class BlockPool:
+             # groups need. The request's own slab is continued first.
+             policy = [
+                 successor,
+-                partial(take_successor, allow_eviction=True, if_oldest=False),
++                partial(take_successor, allow_eviction=True),
++                evict_stranded,
+                 take_spare_slab,
+-                partial(take_spare_slab, allow_eviction=True),
+                 take_block,
+                 evict_block,
+                 take_slab,
+@@ -1182,7 +1209,9 @@ class BlockPool:
+     def slabs_to_cover(self, num_blocks: int) -> int:
+         """New slabs needed to cover `num_blocks` more blocks after this group's
+         spare blocks."""
+-        num_spare = len(self._candidates)
++        # No credit for spare blocks of held slabs in exclusive mode (ed1e121928 gives
++        # none while free slabs remain); the credit admits prefills that cannot finish.
++        num_spare = 0 if self.slab_sharing_preference == "exclusive" else len(self._candidates)
+         return cdiv(max(0, num_blocks - num_spare), self.blocks_per_slab)
+ 
+     def is_block_writable(self, block: KVCacheBlock) -> bool:
