@@ -9,6 +9,7 @@ the tree would build. `get_kv_cache_configs` then gets one layer-config dict
 per stage, as it gets one per worker.
 """
 
+import functools
 from collections import deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -151,13 +152,24 @@ def plan(
         [x.name for x in get_supported_kv_cache_layouts(get_current_attn_backends(vc))]
     ]
     slab_tree = compat.has_slabs(P)
-    if slab_tree:  # #71224 resolves the layout before the Mamba block size
+    # examples/layout_choice.diff: the layout whose plan holds the fewest slab
+    # bytes per request, chosen after the Mamba block size.
+    layout_cost = getattr(P, "kv_cache_bytes_per_request", None)
+    if slab_tree and layout_cost is None:
+        # #71224 resolves the layout before the Mamba block size
         resolve_kv_cache_layout(vc, supported, list(lcs.values()))
     mamba_block_size = P.resolve_mamba_block_size(vc, stage_lcs)
     if mamba_block_size is not None:
         vc.cache_config.mamba_block_size = mamba_block_size
         lcs, stage_lcs = layer_configs()
-    if not slab_tree:
+    if layout_cost is not None:
+        resolve_kv_cache_layout(
+            vc,
+            supported,
+            list(lcs.values()),
+            cost=functools.partial(layout_cost, vc, stage_lcs),
+        )
+    elif not slab_tree:
         resolve_kv_cache_layout(vc, supported, list(lcs.values()))
     return Plan(
         vllm_config=vc,

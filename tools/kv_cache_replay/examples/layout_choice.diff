@@ -1,0 +1,117 @@
+diff --git a/vllm/v1/attention/backends/utils.py b/vllm/v1/attention/backends/utils.py
+index bd86de8dff..d8a8fd998d 100644
+--- a/vllm/v1/attention/backends/utils.py
++++ b/vllm/v1/attention/backends/utils.py
+@@ -381,6 +381,7 @@ def resolve_kv_cache_layout(
+     vllm_config: VllmConfig,
+     supported_layouts: list[list[str]],
+     layer_configs: Iterable[KVCacheLayerConfig] | None = None,
++    cost: Callable[[KVCacheLayout], object] | None = None,
+ ) -> KVCacheLayout:
+     """Resolve one KV cache layout for the whole model.
+ 
+@@ -393,7 +394,9 @@ def resolve_kv_cache_layout(
+     `VLLM_KV_CACHE_LAYOUT` must be one of the candidates or resolution fails,
+     with the legacy `NHD`/`HND` names as aliases for `LBNHC`/`LBHNC`; the
+     connector's preference is used when compatible and dropped with a warning
+-    otherwise. A layout already present on `cache_config` wins outright, and
++    otherwise. Without either, `cost` (when given) picks the candidate whose
++    plan holds the fewest bytes per request. A layout already present on
++    `cache_config` wins outright, and
+     the result is recorded there (see `CacheConfig.kv_cache_layout`); it
+     reaches workers through the `set_kv_cache_layout` RPC and
+     `KVCacheConfig.kv_cache_layout`.
+@@ -487,6 +490,11 @@ def resolve_kv_cache_layout(
+                 f"Using {candidates[0].name} instead."
+             )
+             layout = candidates[0]
++    elif cost is not None and len(candidates) > 1:
++        # The layouts differ in the bytes a request holds once the planner
++        # rounds every group up to whole slabs. Take the cheapest; ties keep
++        # the backends' preference order.
++        layout = min(candidates, key=cost)
+     else:
+         layout = candidates[0]
+ 
+diff --git a/vllm/v1/core/kv_cache_planning.py b/vllm/v1/core/kv_cache_planning.py
+index cde941987c..1e47a5f2c8 100644
+--- a/vllm/v1/core/kv_cache_planning.py
++++ b/vllm/v1/core/kv_cache_planning.py
+@@ -1123,6 +1123,42 @@ def resolve_mamba_block_size(
+     )
+ 
+ 
++def kv_cache_bytes_per_request(
++    vllm_config: VllmConfig,
++    layer_configs: list[dict[str, KVCacheLayerConfig]],
++    layout: KVCacheLayout,
++) -> tuple[int, int]:
++    """Bytes of the whole slabs one `max_model_len` request holds under `layout`,
++    then the slab size to break ties.
++
++    The slabs are counted as `get_max_concurrency_for_kv_cache_config` counts
++    them, so the layout with the lowest cost logs the largest KV cache. A
++    layer-outer slab has a region per layer of the group with the most layers,
++    so a group with fewer layers leaves the other regions of its slabs empty; a
++    block-outer slab packs the group's blocks into the whole slab.
++    """
++    cache_config = vllm_config.cache_config
++    resolved = cache_config.kv_cache_layout
++    cache_config.kv_cache_layout = layout.name
++    try:
++        groups = [
++            group
++            for group in get_global_kv_cache_groups(vllm_config, layer_configs)
++            if not group.host_resident
++        ]
++        slabs = sum(
++            cdiv(
++                group.max_allocated_blocks_per_request(vllm_config),
++                group.blocks_per_slab,
++            )
++            for group in groups
++        )
++        slab_bytes = _get_kv_cache_bytes_per_slab(groups, layout)
++        return slabs * slab_bytes, slab_bytes
++    finally:
++        cache_config.kv_cache_layout = resolved
++
++
+ def get_global_kv_cache_groups(
+     vllm_config: VllmConfig,
+     layer_configs: list[dict[str, KVCacheLayerConfig]],
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index 106f761033..d626aec17f 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -63,6 +63,7 @@ from vllm.v1.core import kv_cache_utils
+ from vllm.v1.core.kv_cache_planning import (
+     finalize_extensible_kv_cache,
+     get_global_kv_cache_groups,
++    kv_cache_bytes_per_request,
+     plan_kv_cache,
+     resolve_mamba_block_size,
+ )
+@@ -309,16 +310,17 @@ class EngineCore:
+             reason = executor.extensible_kv_cache_unsupported_reason(layer_configs)
+             if reason is not None:
+                 executor.disable_extensible_kv_cache(reason)
+-        layout = resolve_kv_cache_layout(
+-            vllm_config,
+-            self.model_executor.get_supported_kv_cache_layouts(),
+-            [lc for layers in layer_configs for lc in layers.values()],
+-        )
+         mamba_block_size = resolve_mamba_block_size(vllm_config, layer_configs)
+         if mamba_block_size is not None:
+             vllm_config.cache_config.mamba_block_size = mamba_block_size
+             self.model_executor.set_mamba_block_size(mamba_block_size)
+             layer_configs = self.model_executor.get_kv_cache_layer_configs()
++        layout = resolve_kv_cache_layout(
++            vllm_config,
++            self.model_executor.get_supported_kv_cache_layouts(),
++            [lc for layers in layer_configs for lc in layers.values()],
++            cost=partial(kv_cache_bytes_per_request, vllm_config, layer_configs),
++        )
+ 
+         global_kv_cache_groups = get_global_kv_cache_groups(vllm_config, layer_configs)
+         vllm_config.adjust_dcp_kv_cache_interleave_size(global_kv_cache_groups)

@@ -55,6 +55,11 @@ The `head` and `fix` arms are #71224, which splits the KV cache pool into slabs:
 
 Both #71224 arms preempt no request here, and `fix` takes fewer steps than main; preemptions are what predict GPU throughput (see Metrics).
 Over 3000 requests `fix` reaches 90.9% against main's 68.5%, and on models where the head preempts (deepseek-v4-flash, kimi-k3.1-pro, inkling-2-mini with the BLHNC layout) the patch takes preemptions to 0 or 1.
+`examples/layout_choice.diff` changes how the engine core picks the KV cache layout when the backends accept more than one: it plans the model under each and keeps the layout whose `max_model_len` request holds the fewest bytes in whole slabs.
+A layer-outer slab has one region per layer of the group with the most layers, so a group with few layers leaves most of its slab empty; on MiniMax-M3 at TP4 (3 dense layers next to groups of 19) the head picks LBHNC and holds 7.23M tokens, BLHNC holds 8.53M like main.
+`run` applies the same choice when the tree has the patch and `--kv-cache-layout` is not given.
+At 600 requests of agentx-longtail on MiniMax-M3 (`--tp 4`, no `--kv-cache-layout`), main gets 92.0% with 0 preemptions, the head 91.5% with 6, and the head with this patch 92.0% with 0 in main's step count.
+
 `finished` is 968 of 1000 because 32 requests of this trace are longer than the model's `max_model_len`; they are skipped and counted in `skipped_too_long`.
 
 Arms run one at a time unless `--jobs` says otherwise.
