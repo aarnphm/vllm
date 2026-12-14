@@ -169,29 +169,33 @@ def plan(
     )
 
 
-def get_kv_cache_configs(p: Plan, available_bytes: int) -> list:
-    """The tree's per-stage KVCacheConfigs for `available_bytes` per rank."""
+def get_kv_cache_configs(p: Plan, available_bytes: int) -> tuple[list, Any]:
+    """The tree's per-stage KVCacheConfigs for `available_bytes` per rank, and
+    the scheduler's KVCacheConfig when the tree plans both in one call
+    (`plan_kv_cache`), else None."""
     from vllm.v1.core import kv_cache_planning as P
 
     vc = p.vllm_config
     vc.adjust_dcp_kv_cache_interleave_size(p.groups)
-    n = len(p.stage_layer_configs)
-    cfgs = P.get_kv_cache_configs(
-        vc, p.stage_layer_configs, [available_bytes] * n, p.groups
-    )
+    args = (vc, p.stage_layer_configs, [available_bytes] * len(p.stage_layer_configs))
+    if hasattr(P, "plan_kv_cache"):
+        sc, cfgs = P.plan_kv_cache(*args, p.groups)
+        return cfgs, sc
+    cfgs = P.get_kv_cache_configs(*args, p.groups)
     for c in cfgs:
         c.kv_cache_layout = vc.cache_config.kv_cache_layout
-    return cfgs
+    return cfgs, None
 
 
-def scheduler_kv_cache_config(p: Plan, cfgs: list):
+def scheduler_kv_cache_config(p: Plan, cfgs: list, sc=None):
     """The rest of `_initialize_kv_caches`: the scheduler's KVCacheConfig and
     its block_size and hash block size."""
     from vllm.v1.core import kv_cache_planning as P
     from vllm.v1.core import kv_cache_utils as U
 
     vc = p.vllm_config
-    sc = U.generate_scheduler_kv_cache_config(cfgs)
+    if sc is None:
+        sc = U.generate_scheduler_kv_cache_config(cfgs)
     vc.cache_config.num_gpu_blocks = sc.num_blocks
     groups = sc.kv_cache_groups
     cacheable = [g.block_size for g in groups if g.prefix_cacheable]
@@ -200,11 +204,13 @@ def scheduler_kv_cache_config(p: Plan, cfgs: list):
     vc.validate_block_size()
     block_size, hash_block_size = U.resolve_kv_cache_block_sizes(sc, vc)
     align = U.resolve_cache_hit_alignment_tokens(sc, vc, block_size, hash_block_size)
-    stages = P.get_pipeline_stages(vc, cfgs)
     for c in (*cfgs, sc):
         c.hash_block_size = hash_block_size
         c.cache_hit_alignment_tokens = align
-        c.pipeline_stages = stages
+    if hasattr(P, "get_pipeline_stages"):
+        stages = P.get_pipeline_stages(vc, cfgs)
+        for c in (*cfgs, sc):
+            c.pipeline_stages = stages
     return sc, block_size, hash_block_size
 
 

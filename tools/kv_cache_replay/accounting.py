@@ -138,7 +138,7 @@ class PoolAccounting:
             )
             self._count_cached_blocks(U)
             return
-        self.slab_pool = slab_pool = km.coordinator.block_pool.slab_pool
+        self.slab_pool = slab_pool = mgrs[0].block_pool.slab_pool
         # SlabPool only indexes these lists; numpy arrays let a step read them
         # without a copy.
         assert not any(slab_pool.ref_counts) and not any(slab_pool.cached_counts)
@@ -227,10 +227,7 @@ class PoolAccounting:
     def _referenced(self, m) -> dict:
         """Unique non-null blocks the requests of `m` hold, detached
         checkpoints included."""
-        lists = list(m.req_to_blocks.values())
-        detached = getattr(m, "_pending_prefill_checkpoints", None)
-        if detached:
-            lists.append([b for _, b in detached.values()])
+        lists = [*m.req_to_blocks.values(), compat.held_checkpoints(m)]
         uniq: dict = {}  # id -> block (KVCacheBlock is not hashable)
         for blocks in lists:
             uniq.update(zip(map(id, blocks), blocks))
@@ -469,6 +466,14 @@ class _OwnedPool:
         if ret:
             k = self._pool.blocks_per_slab
             self._own_pay[[b.block_id // k for b in ret]] = self._pay
+        return ret
+
+    def allocate(self, *args, **kwargs):
+        # f9f19f3fe8 to 08e21fce18 claim through one `allocate` call.
+        ret = self._pool.allocate(*args, **kwargs)
+        if ret[0]:
+            k = self._pool.blocks_per_slab
+            self._own_pay[[b.block_id // k for b in ret[0]]] = self._pay
         return ret
 
     def claim(self, block_ids, *args, **kwargs):

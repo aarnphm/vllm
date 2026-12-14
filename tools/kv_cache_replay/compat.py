@@ -14,6 +14,23 @@ def slab_bytes(kv_cache_planning, groups, layout) -> int:
     return kv_cache_planning._get_kv_cache_bytes_per_slab(groups, layout)
 
 
+def any_block_pool(kv_cache_manager):
+    """A block pool of the manager. On main every group shares one; on #71224
+    every group has its own over one SlabPool, and from 97b741ecfc
+    `KVCacheManager.block_pool` raises for more than one group."""
+    return kv_cache_manager.coordinator.single_type_managers[0].block_pool
+
+
+def held_checkpoints(manager) -> list:
+    """Mamba checkpoints a manager holds outside `req_to_blocks`: detached
+    prefill checkpoints, and from 62e6261545 the prompt checkpoint kept
+    through decode."""
+    blocks = [
+        b for _, b in getattr(manager, "_pending_prefill_checkpoints", {}).values()
+    ]
+    return blocks + list(getattr(manager, "_prompt_checkpoints", {}).values())
+
+
 def num_free_slabs(block_pool) -> int:
     slab_pool = getattr(block_pool, "slab_pool", None)
     if slab_pool is None:

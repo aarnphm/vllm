@@ -31,30 +31,30 @@ Each arm gets a detached worktree with the patch applied by `git apply`, and the
 
 ```bash
 python -m tools.kv_cache_replay compare --repo ~/vllm \
-    --arm main=3b3ffc977c \
-    --arm head=a3591ec816 \
-    --arm fix=a3591ec816+tools/kv_cache_replay/examples/exclusive_policy_fixes.diff \
+    --arm main=eb8aff0a4b \
+    --arm head=a38fc666c7 \
+    --arm fix=a38fc666c7+tools/kv_cache_replay/examples/exclusive_policy_fixes.diff \
     -- --model Qwen/Qwen3.8-Flash-Next --tp 2 --kv-cache-layout BLNHC \
        --trace agentx-longtail --kv-gib x1.5 --closed-loop 64 --max-requests 1000
 ```
 
 ```text
 arm   commit      hit %  preemptions  steps  steps/base  finished  refused  failed allocs
-main  3b3ffc977c   65.0            7  36636       1.000  968/1000     2059              7
-head  a3591ec816   18.7           16  42898       1.171  968/1000    16259             16
-fix   a3591ec816   41.8            0  41037       1.120  968/1000    13027              0
+main  eb8aff0a4b   65.0            7  36636       1.000  968/1000     2059              7
+head  a38fc666c7   85.0            0  37510       1.024  968/1000     6116              0
+fix   a38fc666c7   88.3            0  35972       0.982  968/1000      536              0
 ```
 
 The first arm is the base of the `steps/base` column.
 The `head` and `fix` arms are #71224, which splits the KV cache pool into slabs: a slab is a fixed-size chunk of the pool that holds `blocks_per_slab` blocks of one KV cache group.
-`examples/exclusive_policy_fixes.diff` changes the exclusive slab policy of `BlockPool`:
-- admission gives no credit for spare blocks of held slabs;
-- a cached free slab is no longer evicted while free blocks of held slabs are unused;
+`examples/exclusive_policy_fixes.diff` changes the exclusive slab policy of `BlockPool` and `SlabPool`:
+- the full-sequence check gives no credit for free blocks of slabs the group already holds;
+- an uncached free block of a held slab is taken before a free slab with cached blocks is evicted;
 - the request's next block in its own slab is evicted only if it was released before the next free slab;
-- a cached attention block stranded in a held slab is evicted if it was released before the oldest cached free slab.
+- a cached block stranded in a held slab is evicted if it was released before the oldest cached free slab.
 
-`fix` preempts no request and takes fewer steps; preemptions are what predict GPU throughput (see Metrics).
-Over the first 1000 requests both #71224 arms trail main's hit rate; over 3000 requests `fix` reaches 72.8% against main's 68.5%.
+Both #71224 arms preempt no request here, and `fix` takes fewer steps than main; preemptions are what predict GPU throughput (see Metrics).
+Over 3000 requests `fix` reaches 90.9% against main's 68.5%, and on models where the head preempts (deepseek-v4-flash, kimi-k3.1-pro, inkling-2-mini with the BLHNC layout) the patch takes preemptions to 0 or 1.
 `finished` is 968 of 1000 because 32 requests of this trace are longer than the model's `max_model_len`; they are skipped and counted in `skipped_too_long`.
 
 Arms run one at a time unless `--jobs` says otherwise.

@@ -190,7 +190,7 @@ def run(a: argparse.Namespace) -> dict:
         avail = int(float(a.kv_gib) * 2**30)
     while True:
         try:
-            cfgs = kv_config.get_kv_cache_configs(p, avail)
+            cfgs, sc = kv_config.get_kv_cache_configs(p, avail)
             break
         except ValueError as e:
             # The pool cannot hold one request of max_model_len: plan for the
@@ -203,7 +203,7 @@ def run(a: argparse.Namespace) -> dict:
                 f"{cur}; replanned at {auto_mml}"
             )
             p = plan(auto_mml)
-    sc, block_size, hash_block_size = kv_config.scheduler_kv_cache_config(p, cfgs)
+    sc, block_size, hash_block_size = kv_config.scheduler_kv_cache_config(p, cfgs, sc)
     vc = p.vllm_config
     sched = Scheduler(
         vllm_config=vc,
@@ -280,7 +280,7 @@ def run(a: argparse.Namespace) -> dict:
         res = allocate_slots(request, *args, **kwargs)
         if res is None and was_running:
             ctr["failed_allocations"] += 1
-            fail_free += compat.num_free_slabs(km.block_pool)
+            fail_free += compat.num_free_slabs(compat.any_block_pool(km))
             fail_spare += sum(
                 sum(map(len, compat.free_blocks_by_slab(pool).values()))
                 / getattr(pool, "blocks_per_slab", 1)
@@ -397,7 +397,7 @@ def run(a: argparse.Namespace) -> dict:
                 clock = max(clock, pending[0].arrival)
             continue
         steps += 1
-        held = (num_slabs - 1 - compat.num_free_slabs(km.block_pool)) * S
+        held = (num_slabs - 1 - compat.num_free_slabs(compat.any_block_pool(km))) * S
         state.observe(steps)
         exact = bool(a.check_every) and (steps - 1) % a.check_every == 0
         if acct is not None:
