@@ -19,6 +19,7 @@ from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.gc_utils import gc_untrack
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.checkpoint_cache import CheckpointCache
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -145,9 +146,41 @@ class SlabPool:
         # Generation of the last whole-slab allocation at each physical slab ID.
         self.allocation_epoch = 0
         self.last_allocation: list[int] = [0] * num_slabs
+        # Blocks per slab that checkpoints retain. An idle slab with any is
+        # parked outside the free queue until checkpoint eviction unpins it.
+        self.pinned_counts = [0] * num_slabs
+        self.num_parked_slabs = 0
+        self.checkpoint_cache: CheckpointCache | None = None
 
     def get_num_free_slabs(self) -> int:
-        return self.free_slab_queue.num_free_slabs
+        return self.free_slab_queue.num_free_slabs + self.num_parked_slabs
+
+    def _free_slab_head(self) -> KVCacheBlock | None:
+        return next(iter(self.free_slab_queue), None)
+
+    def _evict_checkpoints(self) -> None:
+        """Evict checkpoints in policy order until a parked slab is free."""
+        cache = self.checkpoint_cache
+        while not self.free_slab_queue.num_free_slabs and self.num_parked_slabs:
+            assert cache is not None and cache.eviction_order
+            cache.evict(1)
+
+    def pin(self, slab_id: int, block_idle: bool) -> None:
+        self.pinned_counts[slab_id] += 1
+        if (
+            block_idle
+            and self.pinned_counts[slab_id] == 1
+            and not self.ref_counts[slab_id]
+        ):
+            self.free_slab_queue.remove(self.slabs[slab_id])
+            self.num_parked_slabs += 1
+
+    def unpin(self, slab_id: int) -> None:
+        self.pinned_counts[slab_id] -= 1
+        if not self.pinned_counts[slab_id] and not self.ref_counts[slab_id]:
+            self.num_parked_slabs -= 1
+            # Free after uncached slabs, before older cached ones.
+            self.free_slab_queue.insert_before_cached([self.slabs[slab_id]])
 
     def fits(
         self, demands: Mapping["BlockPool", BlockDemand], *, alone: bool = False
@@ -295,10 +328,12 @@ class SlabPool:
         """Claim `slab`, or the next free slab, for `owner` with `num_refs` blocks
         referenced. The previous owner drops the blocks it kept there."""
         if slab is None:
+            self._evict_checkpoints()
             slab = self.free_slab_queue.popleft()
         else:
             self.free_slab_queue.remove(slab)
         slab_id = slab.block_id
+        assert not self.pinned_counts[slab_id]
         if (previous := self.owners[slab_id]) is not None:
             previous._drop_blocks(slab_id)
         self.owners[slab_id] = owner
@@ -311,7 +346,10 @@ class SlabPool:
     def hold(self, slab_id: int) -> None:
         """Reference one more block of a slab, which is free no longer."""
         if self.ref_counts[slab_id] == 0:
-            self.free_slab_queue.remove(self.slabs[slab_id])
+            if self.pinned_counts[slab_id]:
+                self.num_parked_slabs -= 1
+            else:
+                self.free_slab_queue.remove(self.slabs[slab_id])
         self.ref_counts[slab_id] += 1
 
     def release(
@@ -329,6 +367,9 @@ class SlabPool:
                 continue
             if (owner := self.owners[slab_id]) is not None:
                 owner._on_slab_idle(slab_id)
+            if self.pinned_counts[slab_id]:
+                self.num_parked_slabs += 1
+                continue
             if evict_last or (self.cached_counts[slab_id] and not evict_first):
                 last.append(self.slabs[slab_id])
             else:
@@ -956,6 +997,9 @@ class BlockPool:
             self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
         if moved_hashes:
             self._unmaterialized_block_ids.add(dst_block.block_id)
+        if src_block.cache_ref_cnt:
+            assert self.slab_pool.checkpoint_cache is not None
+            self.slab_pool.checkpoint_cache.move_tail(src_block, dst_block, moved_hashes)
 
     def get_hit_capacity(
         self,
@@ -981,10 +1025,24 @@ class BlockPool:
         successors = 0
         if last is not None:
             for i in range(last.block_id + 1, (last.block_id // k + 1) * k):
-                if i in hit_ids or (not alone and self.blocks[i].ref_cnt):
+                if i in hit_ids or (
+                    not alone
+                    and (self.blocks[i].ref_cnt or self.blocks[i].cache_ref_cnt)
+                ):
                     break
                 successors += 1
-        return free + k * len(reopened) - len(hit_ids), reopened, successors
+        holes = free + k * len(reopened) - len(hit_ids)
+        if not alone and (cache := self.slab_pool.checkpoint_cache) and cache.nodes:
+            # Checkpoint-retained blocks are neither free nor freed by a hit.
+            ref_counts = self.slab_pool.ref_counts
+            for i in hit_ids:
+                if ref_counts[i // k] and self.blocks[i].cache_ref_cnt:
+                    holes += 1
+            for slab_id in reopened:
+                for block in self._blocks_in_slab(slab_id):
+                    if block.cache_ref_cnt and block.block_id not in hit_ids:
+                        holes -= 1
+        return holes, reopened, successors
 
     def get_new_blocks(
         self,
@@ -1045,11 +1103,12 @@ class BlockPool:
             if fresh and exclusive and candidates:
                 # Use an uncached hole of a held slab before evicting a cached
                 # free slab.
-                head = next(iter(self.slab_pool.free_slab_queue)).block_id
+                head_slab = self.slab_pool._free_slab_head()
                 i = next(iter(candidates))
                 if not candidates[i][0] and (
-                    self.slab_pool.cached_counts[head]
-                    or self.slab_pool.has_pending_readers(head)
+                    head_slab is None
+                    or self.slab_pool.cached_counts[head_slab.block_id]
+                    or self.slab_pool.has_pending_readers(head_slab.block_id)
                 ):
                     blocks.append(self._claim_block(self.blocks[i]))
                     continue
@@ -1067,13 +1126,16 @@ class BlockPool:
 
     def _older_than_free_slab(self, age: int) -> bool:
         """Whether a cached block was released before the next free slab."""
-        slab = next(iter(self.slab_pool.free_slab_queue))
-        return age < self.slab_pool.last_release[slab.block_id]
+        slab = self.slab_pool._free_slab_head()
+        # Only checkpoint eviction can free a parked slab.
+        return slab is None or age < self.slab_pool.last_release[slab.block_id]
 
     def _prefer_block(self, age: int) -> bool:
         """Prefer an older block over evicting a newer slab."""
         pool = self.slab_pool
-        slab = next(iter(pool.free_slab_queue))
+        slab = pool._free_slab_head()
+        if slab is None:
+            return True
         i = slab.block_id
         return age < pool.last_release[i] and (
             bool(pool.cached_counts[i]) or pool.has_pending_readers(i)
@@ -1127,10 +1189,12 @@ class BlockPool:
     def _on_slab_idle(self, slab_id: int) -> None:
         """An idle slab's free blocks come back only by a hit or with the slab."""
         self.num_held_slabs -= 1
-        self._idle_block_order[slab_id] = {
-            block.block_id: self._candidates.pop(block.block_id)[1]
-            for block in self._blocks_in_slab(slab_id)
-        }
+        order = self._idle_block_order[slab_id] = {}
+        for block in self._blocks_in_slab(slab_id):
+            if (candidate := self._candidates.pop(block.block_id, None)) is not None:
+                order[block.block_id] = candidate[1]
+            else:
+                assert block.cache_ref_cnt
 
     def has_pending_readers(self, slab_id: int) -> bool:
         k = self.blocks_per_slab
@@ -1239,8 +1303,29 @@ class BlockPool:
             (i, age)
             for slab_id in selected_slabs
             for i, age in self._idle_block_order.pop(slab_id).items()
-            if not self.blocks[i].ref_cnt
+            if not self.blocks[i].ref_cnt and not self.blocks[i].cache_ref_cnt
         )
+
+    def pin_block(self, block: KVCacheBlock) -> None:
+        """A checkpoint retains `block`: it is no longer a free block."""
+        slab_id = block.block_id // self.blocks_per_slab
+        idle = not block.ref_cnt
+        if idle:
+            self._candidates.pop(block.block_id, None)
+            if (order := self._idle_block_order.get(slab_id)) is not None:
+                order.pop(block.block_id, None)
+        self.slab_pool.pin(slab_id, idle)
+
+    def unpin_block(self, block: KVCacheBlock) -> None:
+        """No checkpoint retains `block` any more."""
+        slab_id = block.block_id // self.blocks_per_slab
+        if not block.ref_cnt:
+            age = next(self.slab_pool.release_order)
+            if self.slab_pool.ref_counts[slab_id]:
+                self._enqueue_candidates(((block.block_id, age),))
+            else:
+                self._idle_block_order.setdefault(slab_id, {})[block.block_id] = age
+        self.slab_pool.unpin(slab_id)
 
     def slabs_with_hits(
         self, num_blocks: int, hits: Sequence[KVCacheBlock], *, alone: bool = False
@@ -1286,7 +1371,10 @@ class BlockPool:
                 f"This indicates a bug in the KV connector - workers should "
                 f"only report block IDs that were allocated by the scheduler."
             )
-            self._maybe_evict_cached_block(self.blocks[block_id])
+            block = self.blocks[block_id]
+            if block.cache_ref_cnt and self.slab_pool.checkpoint_cache is not None:
+                self.slab_pool.checkpoint_cache.invalidate({id(block): None})
+            self._maybe_evict_cached_block(block)
 
     def reset_prefix_cache(self, *, emit_event: bool = True) -> bool:
         """Reset prefix cache. This function may be used in RLHF
@@ -1380,7 +1468,8 @@ def free_blocks(
             slab_id = block.block_id // pool.blocks_per_slab
             order = next(pool.slab_pool.release_order)
             pool.slab_pool.last_release[slab_id] = order
-            candidates[pool].append((block.block_id, order))
+            if not block.cache_ref_cnt:
+                candidates[pool].append((block.block_id, order))
             released[pool.slab_pool].append(slab_id)
 
     for pool, entries in candidates.items():

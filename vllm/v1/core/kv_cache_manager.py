@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
+import os
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -178,6 +179,8 @@ class KVCacheManager:
             scheduler_block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
             metrics_collector=self.metrics_collector,
+            enable_checkpoint_cache=self.enable_caching
+            and not os.environ.get("VLLM_DISABLE_CHECKPOINT_CACHE"),
         )
         # One predicate, read by both sides of the feature, so the scheduler
         # cannot end a chunk at a junction the manager would refuse -- a refused
@@ -655,6 +658,9 @@ class KVCacheManager:
         )
         if selections is None:  # Allocation Failed
             return None
+        if num_new_computed_tokens:
+            end = num_local_computed_tokens // self.coordinator.hash_block_size
+            self.coordinator.checkpoint_cache.touch(request.block_hashes[end - 1])
         new_blocks = self.coordinator.post_process_allocation(
             request,
             selections,
@@ -680,7 +686,9 @@ class KVCacheManager:
             total_computed_tokens + num_new_tokens,
             request.num_tokens,
         )
-        self.coordinator.cache_blocks(request, num_tokens_to_cache)
+        self.coordinator.cache_blocks(
+            request, num_tokens_to_cache, start=num_local_computed_tokens
+        )
 
         return self.create_kv_cache_blocks(new_blocks)
 
@@ -849,6 +857,8 @@ class KVCacheManager:
         """
         if self.enable_caching:
             self.coordinator.cache_blocks(request, num_computed_tokens)
+            if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                self.coordinator.cache_checkpoints(request)
 
     def create_kv_cache_blocks(
         self, blocks: tuple[list[KVCacheBlock], ...]

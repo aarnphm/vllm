@@ -19,6 +19,7 @@ from vllm.v1.core.kv_cache_utils import (
     BlockHashWithGroupId,
     KVCacheBlock,
     get_block_hash,
+    make_block_hash_with_group_id,
     resolve_block_hashes,
     trim_null_head,
 )
@@ -62,6 +63,9 @@ class SingleTypeKVCacheManager(ABC):
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = False
 
+    # Sparse retention skips intermediate prefill blocks.
+    supports_sparse_retention: ClassVar[bool] = False
+
     # Whether worker-side KV cache zeroing applies to this manager's blocks.
     zeroes_new_blocks: ClassVar[bool] = True
 
@@ -96,6 +100,18 @@ class SingleTypeKVCacheManager(ABC):
     def sliding_window_reach(cls, config: ManagerConfig) -> int:
         """Tokens before a step's first position to keep readable; 0 means no limit."""
         return 0
+
+    @classmethod
+    def get_num_required_context_tokens(
+        cls, params: "SingleTypeKVCacheManager.Params", hit_length: int,
+        num_request_tokens: int,
+    ) -> int:
+        """Tokens immediately before a prefix hit that must be cached to resume.
+
+        A window may extend past the start of the request. Zero means the
+        remaining prefill supplies all the context this group needs.
+        """
+        return hit_length
 
     @classmethod
     def can_share_block_table(cls, specs: Sequence[KVCacheSpec]) -> bool:
@@ -546,6 +562,74 @@ class SingleTypeKVCacheManager(ABC):
         pending_copies = self._pending_cow_copies
         self._pending_cow_copies = []
         return pending_copies
+
+    def get_cached_blocks(
+        self,
+        block_hashes: list[BlockHash],
+        start_block: int,
+        num_tokens: int,
+        request: Request | None = None,
+    ) -> list[KVCacheBlock] | None:
+        """Return cached blocks covering this range, including a partial tail."""
+        size = self.block_size
+        hash_size = self.block_pool.hash_block_size
+        table = (
+            self.req_to_blocks.get(request.request_id, ())
+            if request is not None
+            else ()
+        )
+        blocks = []
+        for i in range(start_block, cdiv(num_tokens, size)):
+            end = (i + 1) * size
+            # A complete block in the request's table already covers this prefix.
+            if (
+                end <= num_tokens
+                and i < len(table)
+                and table[i].block_hash_num_tokens == end
+            ):
+                blocks.append(table[i])
+                continue
+
+            # Partial tails, detached states and retired windows need a lookup.
+            key = make_block_hash_with_group_id(
+                block_hashes[min(end, num_tokens) // hash_size - 1],
+                self.kv_cache_group_id,
+            )
+            block = self.block_pool.cached_block_hash_to_block.get_one_block(key)
+            # A complete attention block also backs a shorter prefix.
+            if (
+                block is None
+                and end > num_tokens
+                and end // hash_size <= len(block_hashes)
+                and isinstance(self, FullAttentionManager)
+            ):
+                key = make_block_hash_with_group_id(
+                    block_hashes[end // hash_size - 1], self.kv_cache_group_id
+                )
+                block = self.block_pool.cached_block_hash_to_block.get_one_block(key)
+            # A lookup can only borrow context held by existing checkpoints.
+            if block is None or (request is None and not block.cache_ref_cnt):
+                return None
+            blocks.append(block)
+        return blocks
+
+    def cache_decode_blocks(
+        self, request: Request, start_block: int, end_block: int
+    ) -> None:
+        """Cache completed blocks needed by a decode checkpoint."""
+        if end_block > self.num_cached_block.get(request.request_id, 0):
+            return
+        blocks = self.req_to_blocks[request.request_id]
+        self.block_pool.cache_full_blocks(
+            request=request,
+            blocks=blocks,
+            num_cached_blocks=start_block,
+            num_full_blocks=end_block,
+            block_size=self.block_size,
+            kv_cache_group_id=self.kv_cache_group_id,
+            block_mask=[b.block_hash is None for b in blocks[start_block:end_block]],
+            materialized=True,
+        )
 
     def estimate_cached_tokens(self, request_id: str) -> int:
         """Estimate the longest hashed token prefix for `request_id`."""
@@ -1031,6 +1115,8 @@ class RSWAManager(FullAttentionManager):
 
 
 class SlidingWindowManager(SingleTypeKVCacheManager):
+    supports_sparse_retention: ClassVar[bool] = True
+
     @dataclass(frozen=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
         sliding_window: int
@@ -1070,6 +1156,17 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         params = config.params
         assert isinstance(params, SlidingWindowManager.Params)
         return params.sliding_window - 1 + params.extra_retained_tokens
+
+    @classmethod
+    def get_num_required_context_tokens(
+        cls,
+        params: SingleTypeKVCacheManager.Params,
+        hit_length: int,
+        num_request_tokens: int,
+    ) -> int:
+        assert isinstance(params, SlidingWindowManager.Params)
+        # Match the last block even for a one-token window.
+        return max(1, params.sliding_window - 1)
 
     @classmethod
     def max_admission_blocks(
@@ -1685,6 +1782,16 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
         attention_chunk_size: int
 
     @classmethod
+    def get_num_required_context_tokens(
+        cls,
+        params: SingleTypeKVCacheManager.Params,
+        hit_length: int,
+        num_request_tokens: int,
+    ) -> int:
+        assert isinstance(params, ChunkedLocalAttentionManager.Params)
+        return hit_length % params.attention_chunk_size
+
+    @classmethod
     def max_admission_blocks(
         cls,
         config: ManagerConfig,
@@ -1857,7 +1964,18 @@ class MambaManager(SingleTypeKVCacheManager):
     """
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
+    supports_sparse_retention: ClassVar[bool] = True
     zeroes_new_blocks: ClassVar[bool] = False
+
+    @classmethod
+    def get_num_required_context_tokens(
+        cls,
+        params: SingleTypeKVCacheManager.Params,
+        hit_length: int,
+        num_request_tokens: int,
+    ) -> int:
+        # Only the state of the last computed token is needed.
+        return 1
 
     @property
     def has_positionally_stable_blocks(self) -> bool:

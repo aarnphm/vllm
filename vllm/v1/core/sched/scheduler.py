@@ -2709,11 +2709,13 @@ class Scheduler(SchedulerInterface):
         req_indices = {
             req_id: i for i, req_id in enumerate(model_runner_output.req_ids)
         }
+        coordinator = self.kv_cache_manager.coordinator
         for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
             assert num_tokens_scheduled > 0
             request = self.requests.get(req_id)
             output_is_stale = False
             if request is not None:
+                checkpoint_start = coordinator.get_checkpoint_start(request)
                 request.num_in_flight_tokens -= num_tokens_scheduled
                 # Drain any stale share (see _preempt_request) in lockstep.
                 if request.num_stale_output_tokens > 0:
@@ -2841,6 +2843,9 @@ class Scheduler(SchedulerInterface):
                 # a consumed prompt also means every item in it was encoded.
                 request.status = RequestStatus.FINISHED_STOPPED
                 stopped = True
+
+            if not output_is_stale and status_before_stop == RequestStatus.RUNNING:
+                coordinator.cache_checkpoints(request, checkpoint_start)
 
             if new_token_ids and not self.structured_output_manager.accept_tokens(
                 request, new_token_ids
