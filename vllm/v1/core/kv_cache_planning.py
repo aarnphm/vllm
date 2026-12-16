@@ -1123,6 +1123,42 @@ def resolve_mamba_block_size(
     )
 
 
+def kv_cache_bytes_per_request(
+    vllm_config: VllmConfig,
+    layer_configs: list[dict[str, KVCacheLayerConfig]],
+    layout: KVCacheLayout,
+) -> tuple[int, int]:
+    """Bytes of the whole slabs one `max_model_len` request holds under `layout`,
+    then the slab size to break ties.
+
+    The slabs are counted as `get_max_concurrency_for_kv_cache_config` counts
+    them, so the layout with the lowest cost logs the largest KV cache. A
+    layer-outer slab has a region per layer of the group with the most layers,
+    so a group with fewer layers leaves the other regions of its slabs empty; a
+    block-outer slab packs the group's blocks into the whole slab.
+    """
+    cache_config = vllm_config.cache_config
+    resolved = cache_config.kv_cache_layout
+    cache_config.kv_cache_layout = layout.name
+    try:
+        groups = [
+            group
+            for group in get_global_kv_cache_groups(vllm_config, layer_configs)
+            if not group.host_resident
+        ]
+        slabs = sum(
+            cdiv(
+                group.max_allocated_blocks_per_request(vllm_config),
+                group.blocks_per_slab,
+            )
+            for group in groups
+        )
+        slab_bytes = _get_kv_cache_bytes_per_slab(groups, layout)
+        return slabs * slab_bytes, slab_bytes
+    finally:
+        cache_config.kv_cache_layout = resolved
+
+
 def get_global_kv_cache_groups(
     vllm_config: VllmConfig,
     layer_configs: list[dict[str, KVCacheLayerConfig]],

@@ -381,6 +381,7 @@ def resolve_kv_cache_layout(
     vllm_config: VllmConfig,
     supported_layouts: list[list[str]],
     layer_configs: Iterable[KVCacheLayerConfig] | None = None,
+    cost: Callable[[KVCacheLayout], object] | None = None,
 ) -> KVCacheLayout:
     """Resolve one KV cache layout for the whole model.
 
@@ -393,7 +394,9 @@ def resolve_kv_cache_layout(
     `VLLM_KV_CACHE_LAYOUT` must be one of the candidates or resolution fails,
     with the legacy `NHD`/`HND` names as aliases for `LBNHC`/`LBHNC`; the
     connector's preference is used when compatible and dropped with a warning
-    otherwise. A layout already present on `cache_config` wins outright, and
+    otherwise. Without either, `cost` (when given) picks the candidate whose
+    plan holds the fewest bytes per request. A layout already present on
+    `cache_config` wins outright, and
     the result is recorded there (see `CacheConfig.kv_cache_layout`); it
     reaches workers through the `set_kv_cache_layout` RPC and
     `KVCacheConfig.kv_cache_layout`.
@@ -487,6 +490,11 @@ def resolve_kv_cache_layout(
                 f"Using {candidates[0].name} instead."
             )
             layout = candidates[0]
+    elif cost is not None and len(candidates) > 1:
+        # The layouts differ in the bytes a request holds once the planner
+        # rounds every group up to whole slabs. Take the cheapest; ties keep
+        # the backends' preference order.
+        layout = min(candidates, key=cost)
     else:
         layout = candidates[0]
 

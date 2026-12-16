@@ -63,6 +63,7 @@ from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_planning import (
     finalize_extensible_kv_cache,
     get_global_kv_cache_groups,
+    kv_cache_bytes_per_request,
     plan_kv_cache,
     resolve_mamba_block_size,
 )
@@ -309,16 +310,17 @@ class EngineCore:
             reason = executor.extensible_kv_cache_unsupported_reason(layer_configs)
             if reason is not None:
                 executor.disable_extensible_kv_cache(reason)
-        layout = resolve_kv_cache_layout(
-            vllm_config,
-            self.model_executor.get_supported_kv_cache_layouts(),
-            [lc for layers in layer_configs for lc in layers.values()],
-        )
         mamba_block_size = resolve_mamba_block_size(vllm_config, layer_configs)
         if mamba_block_size is not None:
             vllm_config.cache_config.mamba_block_size = mamba_block_size
             self.model_executor.set_mamba_block_size(mamba_block_size)
             layer_configs = self.model_executor.get_kv_cache_layer_configs()
+        layout = resolve_kv_cache_layout(
+            vllm_config,
+            self.model_executor.get_supported_kv_cache_layouts(),
+            [lc for layers in layer_configs for lc in layers.values()],
+            cost=partial(kv_cache_bytes_per_request, vllm_config, layer_configs),
+        )
 
         global_kv_cache_groups = get_global_kv_cache_groups(vllm_config, layer_configs)
         vllm_config.adjust_dcp_kv_cache_interleave_size(global_kv_cache_groups)

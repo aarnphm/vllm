@@ -206,7 +206,13 @@ class SlabPool:
                 demand.hits, last=demand.last if exclusive else None
             )
             if full is not None:
-                full_free -= len(reopened) + pool.slabs_to_cover(full[pool], holes)
+                # No credit for free blocks of slabs an exclusive group already
+                # holds: its placement takes fresh slabs before them, so the
+                # credit admits sequences that cannot finish.
+                full_holes = holes
+                if pool.slab_sharing_preference == "exclusive":
+                    full_holes -= len(pool._candidates)
+                full_free -= len(reopened) + pool.slabs_to_cover(full[pool], full_holes)
                 if full_free < 0:
                     return None
             # Protected exclusive allocations can only reuse their own successors.
@@ -999,13 +1005,33 @@ class BlockPool:
         candidates = self._candidates
         k = self.blocks_per_slab
         blocks: list[KVCacheBlock] = []
+        # Release time of the oldest cached free slab: an exclusive group evicts
+        # an older cached block of a held slab before such a slab, because
+        # slab-sized groups can only evict free slabs and never reach it.
+        cutoff = None
+        if exclusive and candidates:
+            pool = self.slab_pool
+            cutoff = next(
+                (
+                    pool.last_release[slab.block_id]
+                    for slab in pool.free_slab_queue
+                    if pool.cached_counts[slab.block_id]
+                ),
+                None,
+            )
         while len(blocks) < num_blocks:
             last = blocks[-1] if blocks else req_last_block
             if (
                 last is not None
                 and (i := last.block_id + 1) % k
                 and i in candidates
-                and (exclusive or not candidates[i][0])
+                and (
+                    not candidates[i][0]
+                    or (
+                        exclusive
+                        and (not fresh or self._older_than_free_slab(candidates[i][1]))
+                    )
+                )
             ):
                 blocks.append(self._claim_block(self.blocks[i]))
                 continue
@@ -1016,10 +1042,33 @@ class BlockPool:
                 if not fresh or not evict or self._prefer_block(age):
                     blocks.append(self._claim_block(self.blocks[i]))
                     continue
+            if fresh and exclusive and candidates:
+                # Use an uncached hole of a held slab before evicting a cached
+                # free slab.
+                head = next(iter(self.slab_pool.free_slab_queue)).block_id
+                i = next(iter(candidates))
+                if not candidates[i][0] and (
+                    self.slab_pool.cached_counts[head]
+                    or self.slab_pool.has_pending_readers(head)
+                ):
+                    blocks.append(self._claim_block(self.blocks[i]))
+                    continue
+            if fresh and cutoff is not None:
+                stranded = next(
+                    (i for i, (evict, age) in candidates.items() if evict), None
+                )
+                if stranded is not None and candidates[stranded][1] < cutoff:
+                    blocks.append(self._claim_block(self.blocks[stranded]))
+                    continue
             assert fresh
             blocks.extend(self._claim_slab(num_blocks - len(blocks)))
             fresh -= 1
         return blocks
+
+    def _older_than_free_slab(self, age: int) -> bool:
+        """Whether a cached block was released before the next free slab."""
+        slab = next(iter(self.slab_pool.free_slab_queue))
+        return age < self.slab_pool.last_release[slab.block_id]
 
     def _prefer_block(self, age: int) -> bool:
         """Prefer an older block over evicting a newer slab."""
