@@ -1112,11 +1112,17 @@ class BlockPool:
                 ):
                     blocks.append(self._claim_block(self.blocks[i]))
                     continue
-            if fresh and cutoff is not None:
+            # A free slab that only checkpoint eviction can supply costs more
+            # than any standalone cached block.
+            queue_empty = self.slab_pool._free_slab_head() is None
+            if fresh and (cutoff is not None or queue_empty):
                 stranded = next(
                     (i for i, (evict, age) in candidates.items() if evict), None
                 )
-                if stranded is not None and candidates[stranded][1] < cutoff:
+                if stranded is not None and (
+                    queue_empty
+                    or (cutoff is not None and candidates[stranded][1] < cutoff)
+                ):
                     blocks.append(self._claim_block(self.blocks[stranded]))
                     continue
             assert fresh
