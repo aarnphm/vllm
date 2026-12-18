@@ -59,6 +59,9 @@ Over 3000 requests `fix` reaches 90.9% against main's 68.5%, and on models where
 A layer-outer slab has one region per layer of the group with the most layers, so a group with few layers leaves most of its slab empty; on MiniMax-M3 at TP4 (3 dense layers next to groups of 19) the head picks LBHNC and holds 7.23M tokens, BLHNC holds 8.53M like main.
 `run` applies the same choice when the tree has the patch and `--kv-cache-layout` is not given.
 At 600 requests of agentx-longtail on MiniMax-M3 (`--tp 4`, no `--kv-cache-layout`), main gets 92.0% with 0 preemptions, the head 91.5% with 6, and the head with this patch 92.0% with 0 in main's step count.
+`examples/full_context_hash_extension.diff` is for #73790 at 7f147ed374 and 42d0948b26. When a model has no limited-context groups (deepseek-v4.1-flash), `find_longest_cache_hit` stops at the last checkpoint, because the hash extension past it runs only next to a limited group; the patch extends every full-context group past the last checkpoint and trims to the shortest.
+On deepseek-v4.1-flash at 7f147ed374 it takes agentx-longtail from 84.8% to 92.0% and weka-cc-s64 from 88.8% to 91.7%, both with 0 preemptions; main gets 92.4% and 91.9% with 149 and 18.
+From f3c3d98d0e on, #73790 gets 92.6% and 91.9% without it, and the patch changes no step.
 
 `finished` is 968 of 1000 because 32 requests of this trace are longer than the model's `max_model_len`; they are skipped and counted in `skipped_too_long`.
 

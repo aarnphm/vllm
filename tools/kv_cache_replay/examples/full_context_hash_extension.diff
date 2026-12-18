@@ -1,0 +1,44 @@
+diff --git a/vllm/v1/core/kv_cache_coordinator.py b/vllm/v1/core/kv_cache_coordinator.py
+index f3bfd95210..6e5e838462 100644
+--- a/vllm/v1/core/kv_cache_coordinator.py
++++ b/vllm/v1/core/kv_cache_coordinator.py
+@@ -2,7 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ from collections.abc import Sequence
+ 
+-from vllm.utils.math_utils import round_down
++from vllm.utils.math_utils import cdiv, round_down
+ from vllm.v1.core.block_pool import BlockPool
+ from vllm.v1.core.checkpoint_cache import (
+     CheckpointCache,
+@@ -787,6 +787,30 @@ class KVCacheCoordinator:
+             key = cache.find_checkpoint(block_hashes, limit, alignment)
+             node = cache.nodes[key] if key is not None else None
+             hit = shared = node.num_tokens if node else 0
++            if hit < end and not self.limited_context_groups:
++                # Every cacheable group keeps all of its blocks, so a hash match
++                # past the last checkpoint is a full hit, not just a shared prefix.
++                hit = cache.get_checkpoint_blocks(
++                    node, blocks, self.block_pool.null_block
++                )
++                managers = self.single_type_managers
++                ext = [
++                    extend_full_context_hit(
++                        g,
++                        managers[g.group_ids[0]].block_pool,
++                        block_hashes,
++                        hit,
++                        end,
++                        alignment,
++                        blocks,
++                    )
++                    for g in self.full_context_groups
++                ]
++                hit = min(ext, default=hit)
++                for g in self.full_context_groups:
++                    for gid in g.group_ids:
++                        del blocks[gid][cdiv(hit, managers[gid].block_size) :]
++                return tuple(blocks), hit, 0
+             if hit < end and self.limited_context_groups and self.full_context_groups:
+                 group = self.full_context_groups[0]
+                 shared = extend_full_context_hit(
